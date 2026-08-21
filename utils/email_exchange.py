@@ -7,7 +7,7 @@ import os
 
 def send_mail(username, password, msg):
     """Send an email to BridgesDB."""
-    BridgesDB = 'bridges@bridges.torproject.org'
+    BridgesDB = 'bridges@torproject.org'
     gmail_smtp_server = 'smtp.gmail.com'
     
     print(f'sending email via: {username}')
