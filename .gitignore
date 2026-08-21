@@ -1,0 +1,4 @@
+config.ini
+Bot_session.session
+env/
+utils/config.py

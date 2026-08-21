@@ -1,0 +1,47 @@
+_obfs4_msg = 'get transport obfs4'
+_vanilla_msg = 'get transport'
+
+
+class account:
+    def __init__(self, email, password, msg):
+        self.email = email
+        self.password = password
+        self.msg = msg
+
+
+_obfs4_1 = account('mail1@gmail.com',
+                   'pass1',
+                   _obfs4_msg)
+
+_obfs4_2 = account('mail2@gmail.com',
+                   'pass2',
+                   _obfs4_msg)
+
+_vanilla_1 = account('mail3@gmail.com',
+                     'pass3',
+                     _vanilla_msg)
+
+obfs4_accounts = (_obfs4_1, _obfs4_2, )
+vanilla_accounts = (_vanilla_1, )
+
+# Telegram setting
+bot_token = ''
+channel_id = 1234
+bot_session_name = 'Bot_session'
+
+# paths to save receiving bridges
+_base_dir = '/home/ali/Projects/vpn/'
+
+obfs4_base_dir = join(_base_dir, 'obfs4/')
+obfs4_read_emails = join(obfs4_base_dir, 'read_emails/')
+obfs4_new_emails = join(obfs4_base_dir, 'new_emails/')
+obfs4_sent = join(obfs4_base_dir, 'read/')
+
+vanilla_base_dir = join(_base_dir, 'vanilla/')
+vanilla_read_emails = join(vanilla_base_dir, 'read_emails/')
+vanilla_new_emails = join(vanilla_base_dir, 'new_emails/')
+vanilla_sent = join(vanilla_base_dir, 'read/')
+
+# regex to extract bridges from emails
+obfs4_regex = r'(obfs4\s[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\:[0-9]+\s.*iat-mode=[01])'
+vanilla_regex = r'[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\:[0-9]+\s.*$'
