@@ -105,8 +105,12 @@ def create_message(current_files):
     donation_footnote = 'You can help our channel by making a small donation. We appriciate any amount of donation.\n\n'
     donation_footnote += 'BTC:\n`bc1qmf53ajkcz3se42am49xq5xduvhzjaaajj933n2`\n\n' 
     donation_footnote += 'Doge:\n`DEBmVQwukD2kQfvHtymUeNWQuaFXtsKcDQ`\n\n'
-    donation_footnote += 'TRX:\n`TXjoR76t7XPqFAQwrZFDxZK74admWKh2pg`\n\n'
-    donation_footnote += 'XMRT:\n`0xe82e96E53894D6fB338ddcb7684DF92700A8cc1e`'
+    donation_footnote += 'XMRT:\n`0xe82e96E53894D6fB338ddcb7684DF92700A8cc1e`\n\n'
+    donation_footnote += 'XRP:\n`rQh1RsoKaqqRAV1QdcZ2XHuxYW4ZNd1XXg`\n\n'
+    donation_footnote += 'SOL:\n`3J5Uc1eDFV1CmCBn2JQYSSt1SXzmrYJzvVh7LQwFRAHF`\n\n'
+    donation_footnote += 'LTC:\n`ltc1q7y64hh8fge0r7clcuhru0lanuw266lmsfzgqtv`\n\n'
+    donation_footnote += 'Tron network (TRX and USDT):\n`TXjoR76t7XPqFAQwrZFDxZK74admWKh2pg`\n\n'
+    donation_footnote += 'Ethereum and BNB network (ETH, BNB, USDT and Doge):\n`TXjoR76t7XPqFAQwrZFDxZK74admWKh2pg`'
 
     return message, donation_footnote
 
