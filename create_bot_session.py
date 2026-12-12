@@ -1,6 +1,6 @@
 """A simple module to create a Telegram session for our bot."""
 
-from config import bot_token, bot_session_name
+from utils.config import bot_token, bot_session_name
 from pyrogram import Client
 from os.path import exists
 

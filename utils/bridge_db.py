@@ -1,0 +1,197 @@
+"""SQLite storage for bridge intake and Telegram publication history."""
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from .extract_bridges import parse_bridge
+
+
+DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / 'bridges.sqlite3'
+SCHEMA_PATH = Path(__file__).with_name('bridge_schema.sql')
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat(timespec='seconds')
+
+
+class BridgeDatabase:
+    def __init__(self, path=DEFAULT_DB_PATH):
+        self.path = Path(path)
+        # Bridge addresses and their publication history stay local by default.
+        try:
+            self.path.touch(mode=0o600, exist_ok=False)
+        except FileExistsError:
+            pass
+        with self.connect() as db:
+            version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version == 0:
+                db.executescript(SCHEMA_PATH.read_text(encoding='utf-8'))
+            elif version != 1:
+                raise ValueError(f'Unsupported bridge database schema version: {version}')
+
+    @contextmanager
+    def connect(self, *, write=False):
+        db = sqlite3.connect(self.path, timeout=30)
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys = ON')
+        try:
+            with db:
+                if write:
+                    db.execute('BEGIN IMMEDIATE')
+                yield db
+        finally:
+            db.close()
+
+    def _ingest(self, db, transport, source_key, text, seen_at, eligibility):
+        if db.execute('SELECT 1 FROM ingest_batches WHERE source_key = ?', (source_key,)).fetchone():
+            return None, []
+
+        bridges = {}
+        accepted = rejected = 0
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            bridge = parse_bridge(line, transport)
+            if bridge is None:
+                rejected += 1
+                continue
+            accepted += 1
+            bridges[bridge.line] = bridge
+
+        batch = db.execute(
+            '''INSERT INTO ingest_batches (source_key, transport, received_at, accepted_count, rejected_count)
+               VALUES (?, ?, ?, ?, ?)''',
+            (source_key, transport, seen_at, accepted, rejected),
+        ).lastrowid
+        bridge_ids = []
+        for bridge in bridges.values():
+            db.execute(
+                '''INSERT INTO bridges
+                       (transport, address, port, fingerprint, cert, iat_mode, line,
+                        first_seen_at, last_seen_at, eligibility)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT(line) DO UPDATE SET
+                       first_seen_at = min(first_seen_at, excluded.first_seen_at),
+                       last_seen_at = max(last_seen_at, excluded.last_seen_at)''',
+                (bridge.transport, bridge.address, bridge.port, bridge.fingerprint,
+                 bridge.cert, bridge.iat_mode, bridge.line, seen_at, seen_at, eligibility),
+            )
+            bridge_id = db.execute('SELECT id FROM bridges WHERE line = ?', (bridge.line,)).fetchone()[0]
+            bridge_ids.append(bridge_id)
+            db.execute('INSERT INTO batch_bridges VALUES (?, ?)', (batch, bridge_id))
+        return batch, bridge_ids
+
+    def _queue(self, db, transport, bridge_ids, batch_at, state, *, legacy_batch_id=None):
+        if not bridge_ids:
+            return
+        publication = db.execute(
+            '''INSERT INTO publications (channel, state, batch_at, scheduled_at, legacy_batch_id)
+               VALUES (?, ?, ?, ?, ?)''',
+            (transport, state, batch_at, batch_at, legacy_batch_id),
+        ).lastrowid
+        db.executemany(
+            'INSERT INTO publication_bridges VALUES (?, ?, ?)',
+            ((publication, bridge_id, position) for position, bridge_id in enumerate(bridge_ids)),
+        )
+
+    def ingest_email_batch(self, transport, emails):
+        now = utc_now()
+        with self.connect(write=True) as db:
+            bridge_ids = {}
+            for source_key, text in emails:
+                _, ids = self._ingest(db, transport, source_key, text, now, 'approved')
+                bridge_ids.update(dict.fromkeys(ids))
+            self._queue(db, transport, bridge_ids, now, 'queued')
+
+    def import_archive(self, files):
+        with self.connect(write=True) as db:
+            for transport, state, source_key, timestamp, text in files:
+                eligibility = 'approved' if state in ('queued', 'sent') else 'review'
+                batch_id, bridge_ids = self._ingest(db, transport, source_key, text, timestamp, eligibility)
+                if batch_id is not None and state in ('queued', 'sent'):
+                    self._queue(db, transport, bridge_ids, timestamp, state, legacy_batch_id=batch_id)
+                elif state == 'sent':
+                    db.execute(
+                        """UPDATE publications SET state = 'sent'
+                           WHERE state = 'queued' AND attempt_count = 0 AND legacy_batch_id =
+                               (SELECT id FROM ingest_batches WHERE source_key = ?)""",
+                        (source_key,),
+                    )
+
+    def claim_publication(self, channel):
+        with self.connect(write=True) as db:
+            stale_at = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(timespec='seconds')
+            db.execute(
+                """UPDATE publications SET state = 'uncertain', last_error = 'Interrupted attempt'
+                   WHERE channel = ? AND state = 'sending' AND attempted_at < ?""",
+                (channel, stale_at),
+            )
+            if db.execute(
+                "SELECT 1 FROM publications WHERE channel = ? AND state IN ('sending', 'uncertain')",
+                (channel,),
+            ).fetchone():
+                return None
+
+            while True:
+                publication = db.execute(
+                    """SELECT id, batch_at FROM publications
+                       WHERE channel = ? AND state = 'queued' AND scheduled_at <= ?
+                       ORDER BY scheduled_at, id LIMIT 1""",
+                    (channel, utc_now()),
+                ).fetchone()
+                if publication is None:
+                    return None
+
+                # Persist the precise list being sent, even if eligibility changes later.
+                db.execute(
+                    '''DELETE FROM publication_bridges WHERE publication_id = ?
+                       AND bridge_id IN (SELECT id FROM bridges WHERE eligibility != 'approved')''',
+                    (publication['id'],),
+                )
+                lines = [row[0] for row in db.execute(
+                    '''SELECT b.line FROM publication_bridges pb JOIN bridges b ON b.id = pb.bridge_id
+                       WHERE pb.publication_id = ? ORDER BY pb.position''', (publication['id'],),
+                )]
+                if not lines:
+                    db.execute(
+                        "UPDATE publications SET state = 'failed', last_error = 'No eligible bridges' WHERE id = ?",
+                        (publication['id'],),
+                    )
+                    continue
+
+                db.execute(
+                    """UPDATE publications SET state = 'sending', attempted_at = ?,
+                       attempt_count = attempt_count + 1, last_error = NULL WHERE id = ?""",
+                    (utc_now(), publication['id']),
+                )
+                return publication['id'], publication['batch_at'], lines
+
+    def finish_publication(self, publication_id, state, *, message_id=None, error=None):
+        with self.connect(write=True) as db:
+            db.execute(
+                '''UPDATE publications SET state = ?, telegram_message_id = ?, last_error = ?, sent_at = ?
+                   WHERE id = ? AND state IN ('sending', 'uncertain')''',
+                (state, message_id, error, utc_now() if state == 'sent' else None, publication_id),
+            )
+
+    def retry_publication(self, publication_id, error):
+        retry_at = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec='seconds')
+        with self.connect(write=True) as db:
+            db.execute(
+                """UPDATE publications SET state = 'queued', scheduled_at = ?, last_error = ?
+                   WHERE id = ? AND state = 'sending'""",
+                (retry_at, error, publication_id),
+            )
+
+    def published_bridges(self, channel, *, since=None, limit=-1):
+        with self.connect() as db:
+            return db.execute(
+                '''SELECT b.line, b.port, b.iat_mode
+                   FROM bridges b JOIN publication_bridges pb ON b.id = pb.bridge_id
+                   JOIN publications p ON p.id = pb.publication_id
+                   WHERE p.channel = ? AND p.state = 'sent' AND coalesce(p.sent_at, p.batch_at) >= ?
+                         AND b.eligibility = 'approved'
+                   GROUP BY b.id ORDER BY max(coalesce(p.sent_at, p.batch_at)) DESC, b.id DESC LIMIT ?''',
+                (channel, since or '', limit),
+            ).fetchall()

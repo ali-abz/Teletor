@@ -1,45 +1,28 @@
+"""Write the latest published obfs4 bridges to the system Tor config."""
+import argparse
+from pathlib import Path
+
 from utils import config
-import os
-import sys
-
-bridges_to_read = 40
-path = config.obfs4_sent
-
-bridges_to_read = 30
-try:
-    bridges_to_read = int(sys.argv[1])
-except ValueError:
-    pass
-except IndexError:
-    pass
-print(f'bridges to read: {bridges_to_read}')
+from utils.bridge_db import BridgeDatabase, DEFAULT_DB_PATH
 
 
-def read_all_bridges(path_to_file):
-    with open(path_to_file, 'r') as f:
-        file_content = f.read().strip().split('\n\n')
-    return file_content
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('count', nargs='?', default=30, type=int)
+    args = parser.parse_args()
+    if args.count < 1:
+        parser.error('count must be positive')
+
+    database = BridgeDatabase(getattr(config, 'bridge_db_path', DEFAULT_DB_PATH))
+    bridges = database.published_bridges('obfs4', limit=args.count)
+    if not bridges:
+        parser.exit(1, 'No published obfs4 bridges found.\n')
+
+    torrc = 'UseBridges 1\nClientTransportPlugin obfs4 exec /usr/bin/obfs4proxy\n'
+    torrc += ''.join(f'Bridge {bridge["line"]}\n' for bridge in bridges)
+    Path('/etc/tor/torrc').write_text(torrc, encoding='utf-8')
+    print('Done.')
 
 
-raw_file_names = sorted(os.listdir(path), reverse=True)
-raw_file_names = [os.path.join(path, p) for p in raw_file_names]
-
-# extract bridges from files
-bridges = set()
-for file_name in raw_file_names:
-    content = read_all_bridges(file_name)
-    for c in content:
-        bridges.add(c)
-    if len(bridges) >= bridges_to_read:
-        break
-
-
-# create a content to write on /etc/tor/torrc
-content_to_write = 'UseBridges 1\nClientTransportPlugin obfs4 exec /usr/bin/obfs4proxy\n'
-for bridge in bridges:
-    content_to_write += 'Bridge ' + bridge + '\n'
-
-with open('/etc/tor/torrc', 'w') as torrc:
-    torrc.write(content_to_write)
-
-print('Done.')
+if __name__ == '__main__':
+    main()

@@ -1,18 +1,15 @@
-from utils import account
-from utils import config
-from utils import extract_bridges
-from utils import broadcast
+from pathlib import Path
+
+from utils import account, broadcast, config, extract_bridges
+from utils.bridge_db import BridgeDatabase, DEFAULT_DB_PATH
 
 # init email accounts
-obfs1 = account.Account(**config.obfs4_1)
-obfs2 = account.Account(**config.obfs4_2)
-obfs3 = account.Account(**config.obfs4_3)
-obfs_accounts = [obfs1, obfs2, obfs3]
-
-vanilla1 = account.Account(**config.vanilla_1)
-vanilla_accounts = [vanilla1]
-
-all_accounts = [obfs1, obfs2, obfs3, vanilla1]
+obfs_accounts = [
+    account.Account(**account_config)
+    for account_config in (config.obfs4_1, config.obfs4_2, config.obfs4_3)
+]
+vanilla_accounts = [account.Account(**config.vanilla_1)]
+all_accounts = obfs_accounts + vanilla_accounts
 
 
 def send_all():
@@ -22,27 +19,25 @@ def send_all():
 
 def recieve_all():
     for acc in all_accounts:
+        Path(acc.new_emails_dir).mkdir(parents=True, exist_ok=True)
         acc.receive()
 
 
-def extract_all():
-    extract_bridges.extract_from_directory(directories=config.obfs4_dirs,
-                                           regex=config.obfs4_regex)
-    extract_bridges.extract_from_directory(directories=config.vanilla_dirs,
-                                           regex=config.vanilla_regex)
+def extract_all(database):
+    extract_bridges.extract_from_directory(database, config.obfs4_dirs, 'obfs4')
+    extract_bridges.extract_from_directory(database, config.vanilla_dirs, 'vanilla')
 
 
-def broadcast_all():
-    broadcast.send_to_telegram(base_dir=config.obfs4_base_dir,
-                               sent_dir=config.obfs4_sent,
-                               channel_id=config.obfs_channel)
-    broadcast.send_to_telegram(base_dir=config.vanilla_base_dir,
-                               sent_dir=config.vanilla_sent,
-                               channel_id=config.vanilla_channel)
+def broadcast_all(database):
+    try:
+        broadcast.send_to_telegram(database, 'obfs4', config.obfs_channel)
+    finally:
+        broadcast.send_to_telegram(database, 'vanilla', config.vanilla_channel)
 
 
 if __name__ == "__main__":
+    database = BridgeDatabase(getattr(config, 'bridge_db_path', DEFAULT_DB_PATH))
     send_all()
     recieve_all()
-    extract_all()
-    broadcast_all()
+    extract_all(database)
+    broadcast_all(database)

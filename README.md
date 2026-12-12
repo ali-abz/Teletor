@@ -1,0 +1,72 @@
+# Teletor
+
+Teletor collects Tor bridge lines from email and publishes batches to [@tor_bridges](https://t.me/tor_bridges) and [@vanilla_bridges](https://t.me/vanilla_bridges).
+
+## Local database
+
+The bridge inventory, intake history, and Telegram queue live in `bridges.sqlite3` in the Teletor directory by default. To choose another location, set `bridge_db_path` in your private `utils/config.py`. Use Python 3.10 or later. To initialize the default database without contacting email or Telegram, run this from the repository root.
+
+```sh
+python3 -c 'from utils.bridge_db import BridgeDatabase; BridgeDatabase()'
+```
+
+Git tracks [the SQL schema](utils/bridge_schema.sql) and the application code. SQLite files and their journal files are local runtime data. Keep database exports, email spools, and credentials out of commits.
+
+| Table | Contents |
+|---|---|
+| `bridges` | One row per normalized bridge line, including transport, address, port, optional fingerprint, obfs4 options, first and last sightings, and publication eligibility. A changed certificate or IAT mode creates a distinct row. |
+| `ingest_batches` | One row per processed source with a stable import key, timestamp, and accepted and rejected line counts. An email batch can count non-bridge prose as rejected lines. |
+| `batch_bridges` | The bridge configurations found in each source. |
+| `publications` | The bridge-batch queue and sent history, including state, attempt count, and Telegram message ID when recorded. The channel key is `obfs4` or `vanilla`. |
+| `publication_bridges` | The bridge configurations in each post, in display order. |
+
+Timestamps are stored in UTC. The parsed bridge configuration identifies what was collected or published. Periodic connectivity checks and their results are a future extension.
+
+## Import a legacy archive
+
+Run the importer against a local copy of the archive. It reads timestamp-named bridge files, validates each line for the source channel, and commits the import as one transaction. Repeating the same import does not duplicate rows. The importer can run without the private config or Telegram dependencies.
+
+```sh
+python3 import_legacy.py --root /path/to/legacy --archive-timezone Etc/UTC
+```
+
+Use the timezone that the archive host used to name its files. The expected filename format is `YYYY-MM-DD-HH-MM-SS`. By default, the importer reads each transport's root directory as pending, its `read/` subdirectory as sent, and its `rejected/` subdirectory as review-only. For archives with `sent/` directories, pass explicit paths.
+
+```sh
+python3 import_legacy.py --root /path/to/legacy --archive-timezone Etc/UTC \
+  --obfs4-sent /path/to/legacy/obfs4/sent \
+  --vanilla-sent /path/to/legacy/vanilla/sent
+```
+
+The importer records rejection counts for batches that contain no valid bridge lines. Such batches create no publication row. This includes old vanilla batches whose obfs4 entries kept `cert=` and `iat-mode=` after losing their transport prefix. Imported sent batches have a batch date and a `sent` state. Their exact send time and Telegram message ID are unknown.
+
+## Inspect the data
+
+Open `bridges.sqlite3` locally in a SQLite viewer, or start the SQLite shell in read-only mode.
+
+```sh
+sqlite3 -readonly bridges.sqlite3
+```
+
+```sql
+SELECT transport, count(*) AS bridges
+FROM bridges GROUP BY transport;
+
+SELECT transport, count(*) AS batches,
+       sum(accepted_count) AS accepted_lines, sum(rejected_count) AS rejected_lines
+FROM ingest_batches GROUP BY transport;
+
+SELECT id, channel, state, batch_at, sent_at, telegram_message_id, last_error
+FROM publications ORDER BY id DESC LIMIT 20;
+
+PRAGMA integrity_check;
+PRAGMA foreign_key_check;
+```
+
+## Publishing and recovery
+
+`run.py` imports the email spool and sends one queued batch per channel. It commits intake before archiving the processed email, so a retry can recognize a source it already ingested. `broadcast_iat_bridges.py` uses sent obfs4 batches for its weekly roundup. `replace_bridges.py` uses the latest eligible obfs4 entries from sent history and writes them to the host's Tor configuration.
+
+When a send may have reached Telegram but its result was lost, Teletor marks the publication `uncertain` and holds that channel's queue. Check Telegram for the attempted post. If it exists, record its Telegram message ID and UTC send time and set the publication to `sent`. If you confirm it was never posted, set the publication back to `queued`.
+
+Run the offline regression tests with `python3 -m unittest discover -s tests`.

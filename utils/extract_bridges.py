@@ -1,99 +1,89 @@
-"""Extract bridges from stored files."""
-import os
+"""Parse bridge lines and ingest the email spool."""
+import hashlib
+import ipaddress
 import re
-from time import strftime
+from dataclasses import dataclass
+from pathlib import Path
 
 
-def _extract_bridges(email_string, regex):
-    """
-    Extract bridges from the given email_string.
-
-    Args:
-        email_string: a list that each of its items is a plain text email
-
-    Returns: a list of bridges
-    """
-    bridges = []
-
-    for email in email_string:
-        search_result = re.findall(regex, email)
-        if search_result is not None:
-            bridges.extend(search_result)
-
-    return bridges
+BRIDGE_LINE = re.compile(
+    r'(?:Bridge[ \t]+)?(?:(?P<transport>obfs4)[ \t]+)?'
+    r'(?P<host>[0-9.]+|\[[0-9a-f:.]*:[0-9a-f:.]*\]):(?P<port>[0-9]{1,5})'
+    r'(?:[ \t]+(?P<fingerprint>[0-9a-f]{40}))?(?P<options>.*)',
+    re.IGNORECASE,
+)
+OBFS4_OPTIONS = re.compile(
+    r'(?:[ \t]+cert=(?P<cert>[A-Za-z0-9+/]+={0,2})[ \t]+iat-mode=(?P<iat>[012])'
+    r'|[ \t]+iat-mode=(?P<iat_first>[012])[ \t]+cert=(?P<cert_last>[A-Za-z0-9+/]+={0,2}))'
+)
 
 
-def _save_bridges(bridge_list, base_dir):
-    """Save the given list or set."""
-    string = ''
-    for bridge in bridge_list:
-        string += bridge + '\n\n'
-
-    file_name = str(strftime('%Y-%m-%d-%H-%M-%S'))
-    file_path = os.path.join(base_dir, file_name)
-    with open(file_path, 'w') as file:
-        file.write(string)
-    print(f'saved as :{file_path}')
+@dataclass(frozen=True)
+class Bridge:
+    transport: str
+    address: str
+    port: int
+    fingerprint: str | None
+    cert: str | None
+    iat_mode: int | None
+    line: str
 
 
-def get_only_file(path):
-    """
-    Get regular files (and not dirs) in the given path.
+def parse_bridge(line, transport):
+    match = BRIDGE_LINE.fullmatch(line.strip())
+    if not match or (match['transport'] or 'vanilla').lower() != transport:
+        return None
 
-    files in sub-directories are ignored
-    """
-    return [file for file in os.listdir(path)
-            if os.path.isfile(os.path.join(path, file))]
+    try:
+        address = ipaddress.ip_address(match['host'].strip('[]'))
+    except ValueError:
+        return None
+    port = int(match['port'])
+    if not 1 <= port <= 65535:
+        return None
+
+    fingerprint = match['fingerprint']
+    if fingerprint:
+        fingerprint = fingerprint.upper()
+    endpoint = f'[{address}]:{port}' if address.version == 6 else f'{address}:{port}'
+    canonical = f'{endpoint} {fingerprint}' if fingerprint else endpoint
+
+    if transport == 'vanilla':
+        if match['options']:
+            return None
+        return Bridge(transport, str(address), port, fingerprint, None, None, canonical)
+
+    options = OBFS4_OPTIONS.fullmatch(match['options'])
+    if not fingerprint or not options:
+        return None
+    cert = options['cert'] or options['cert_last']
+    iat_mode = int(options['iat'] or options['iat_first'])
+    canonical = f'obfs4 {canonical} cert={cert} iat-mode={iat_mode}'
+    return Bridge(transport, str(address), port, fingerprint, cert, iat_mode, canonical)
 
 
-def _mark_as_read(all_files, new_emails_dir, read_emails_dir):
-    """Move email files to read directory."""
-    for content_file in all_files:
-        source = os.path.join(new_emails_dir, content_file)
-        destination = os.path.join(read_emails_dir, content_file)
-        os.rename(source, destination)
-    print('All mails in emails dir marked as read.')
-
-
-def extract_from_directory(directories: dict, regex):
-    new_emails_dir = directories['new_emails']
-    read_emails_dir = directories['read_emails']
-    base_dir = directories['base']
-
-    """Extract all bridges from stored files and save them."""
-    all_files = get_only_file(new_emails_dir)
-    full_path_files = [os.path.join(new_emails_dir, file)
-                       for file in all_files]
-
-    if all_files == []:
-        print('No mail in emails dir. returning.')
+def extract_from_directory(database, directories, transport):
+    """Commit spool files before archiving them, then queue one post for the batch."""
+    pending = Path(directories['new_emails'])
+    archive = Path(directories['read_emails'])
+    files = sorted(path for path in pending.iterdir() if path.is_file())
+    if not files:
         return
+    archive.mkdir(parents=True, exist_ok=True)
 
-    # a list which we append our email plain texts to it.
-    # we will extract bridges from this list later.
-    email_string = []
+    def emails():
+        for path in files:
+            try:
+                content = path.read_bytes()
+            except FileNotFoundError:
+                continue  # another runner archived it
+            # Include the spool name and contents without storing mailbox identifiers.
+            digest = hashlib.sha256(path.name.encode() + b'\0' + content).hexdigest()
+            yield f'email:{transport}:{digest}', content.decode('utf-8', errors='replace')
 
-    # loop over all the files and append its content to email_string
-    for file in full_path_files:
-        with open(file, 'r') as reader:
-            email_string.append(reader.read())
-
-    # extract bridge from list using a regex
-    bridges = _extract_bridges(email_string, regex)
-
-    if bridges == []:
-        print('No bridges to extract. returning.')
-        _mark_as_read(all_files, new_emails_dir, read_emails_dir)
-        return
-
-    # remove duplicated items
-    bridges_unique = set(bridges)
-
-    # let's show off the number of bridges we received :)
-    print(f'Extracted {len(bridges_unique)} Bridges.')
-
-    # save bridges_unique as a unified text in VPN directory
-    _save_bridges(bridges_unique, base_dir)
-
-    # mark them as read so we won't be dealing with them in future attempts
-    _mark_as_read(all_files, new_emails_dir, read_emails_dir)
+    database.ingest_email_batch(transport, emails())
+    for path in files:
+        try:
+            path.replace(archive / path.name)
+        except FileNotFoundError:
+            continue
