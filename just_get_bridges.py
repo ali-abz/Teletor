@@ -3,4 +3,4 @@ from run import send_all
 
 
 if __name__ == '__main__':
-    send_all()
+    raise SystemExit(0 if send_all() else 1)

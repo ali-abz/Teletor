@@ -1,3 +1,6 @@
+import imaplib
+import logging
+
 from utils import account, broadcast, config, extract_bridges
 from utils.bridge_db import BridgeDatabase, DEFAULT_DB_PATH
 from utils.email_exchange import BRIDGE_ADDRESS
@@ -9,15 +12,23 @@ obfs_accounts = [
 ]
 vanilla_accounts = [account.Account(**config.vanilla_1)]
 all_accounts = obfs_accounts + vanilla_accounts
+logger = logging.getLogger(__name__)
 
 
 def send_all():
-    for acc in all_accounts:
-        acc.send()
+    success = True
+    for number, acc in enumerate(all_accounts, start=1):
+        try:
+            acc.send()
+        except OSError as exc:
+            logger.error('Request account %s failed (%s)', number, type(exc).__name__)
+            success = False
+    return success
 
 
 def receive_all(database):
     reply_address = getattr(config, 'bridge_reply_address', BRIDGE_ADDRESS)
+    success = True
     for transport, accounts in (('obfs4', obfs_accounts), ('vanilla', vanilla_accounts)):
         # Drain any pre-upgrade spool files before reading new replies directly.
         directories = getattr(config, f'{transport}_dirs', None)
@@ -26,11 +37,16 @@ def receive_all(database):
 
         seen_keys = database.seen_mail_keys(transport)
         replies = {}
-        for acc in accounts:
-            for key, body in acc.receive(transport, seen_keys, reply_address):
-                replies[key] = body
-                seen_keys.add(key)
+        for number, acc in enumerate(accounts, start=1):
+            try:
+                for key, body in acc.receive(transport, seen_keys, reply_address):
+                    replies[key] = body
+                    seen_keys.add(key)
+            except (OSError, imaplib.IMAP4.error, RuntimeError) as exc:
+                logger.error('%s mailbox %s failed (%s)', transport, number, type(exc).__name__)
+                success = False
         database.ingest_email_batch(transport, replies.items())
+    return success
 
 
 def broadcast_all(database):
@@ -42,6 +58,7 @@ def broadcast_all(database):
 
 if __name__ == "__main__":
     database = BridgeDatabase(getattr(config, 'bridge_db_path', DEFAULT_DB_PATH))
-    send_all()
-    receive_all(database)
+    sent_requests = send_all()
+    received_replies = receive_all(database)
     broadcast_all(database)
+    raise SystemExit(0 if sent_requests and received_replies else 1)
