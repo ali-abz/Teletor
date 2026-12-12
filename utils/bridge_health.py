@@ -135,6 +135,7 @@ def tor_check(bridge, tools_dir, timeout=90):
 
 
 def run_due_checks(database, tools_dir, limit):
+    health_store.schedule_latest(database)
     completed = 0
     for _ in range(limit):
         claimed = health_store.claim_check(database)
@@ -148,7 +149,12 @@ def run_due_checks(database, tools_dir, limit):
         if tcp.status == 'ok':
             tor = tor_check(bridge, tools_dir)
             health_store.record_check(database, row['id'], token, 'tor', tor)
-        retry_after = 900 if tor and tor.status == 'unavailable' else None
+        outcome = (tor or tcp).status
+        retry_after = None
+        if outcome == 'unavailable' or (
+            outcome in ('failed', 'timeout') and not health_store.previous_check_failed(database, row['id'], token)
+        ):
+            retry_after = health_store.RECHECK_SECONDS
         health_store.finish_check(database, row['id'], token, retry_after=retry_after)
         print(f"Bridge {row['id']} ({row['transport']}): TCP {tcp.status}, Tor {tor.status if tor else 'unchecked'}",
               flush=True)

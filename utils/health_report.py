@@ -4,11 +4,18 @@ from statistics import median
 
 
 REPORT_LANGUAGES = ('zh', 'ru', 'en')
+FEED_URLS = {'obfs4': 'https://t.me/tor_bridges', 'vanilla': 'https://t.me/vanilla_bridges'}
 COPY = {
     'en': {
         'title': 'Teletor Bridge Health',
         'date': '{day} {month} {year} · Last 24 hours',
         'vanilla': 'Vanilla',
+        'latest_batch': 'Latest posted batch · {total} {bridge}',
+        'batch_connected': '{count} connected to Tor',
+        'batch_port_failed': '{count} couldn’t be reached on TCP',
+        'batch_tor_failed': '{count} couldn’t connect to Tor',
+        'batch_pending': '{count} awaiting a fresh check',
+        'all_checks': 'All checks in the last 24 hours',
         'none': 'No bridges checked.',
         'no_port_result': 'No port checks completed.',
         'port': '{ok} of {total} answered the port check (TCP)',
@@ -27,6 +34,12 @@ COPY = {
         'title': 'Teletor 网桥状态',
         'date': '{year}年{month_number}月{day}日 · 过去 24 小时',
         'vanilla': 'Vanilla 普通网桥',
+        'latest_batch': '最新发布 · {total} 个网桥',
+        'batch_connected': '{count} 个成功连接 Tor',
+        'batch_port_failed': '{count} 个 TCP 端口无法连接',
+        'batch_tor_failed': '{count} 个未能连接 Tor',
+        'batch_pending': '{count} 个等待本轮检测',
+        'all_checks': '过去 24 小时的全部检测',
         'none': '没有测试记录。',
         'no_port_result': '端口检查未完成。',
         'port': 'TCP 端口有响应：{ok} 个，共检查 {total} 个',
@@ -44,6 +57,12 @@ COPY = {
         'title': 'Teletor · Проверка мостов',
         'date': '{iso_date} · Последние 24 часа',
         'vanilla': 'Обычные мосты (Vanilla)',
+        'latest_batch': 'Последняя подборка · мостов: {total}',
+        'batch_connected': 'Подключение к Tor — {count}',
+        'batch_port_failed': 'Порт недоступен — {count}',
+        'batch_tor_failed': 'Не подключились к Tor — {count}',
+        'batch_pending': 'Ожидают новой проверки — {count}',
+        'all_checks': 'Все проверки за последние 24 часа',
         'none': 'Проверок не было.',
         'no_port_result': 'Проверка портов не завершена.',
         'port': 'На проверку порта ответили {ok} из {total} (TCP)',
@@ -61,9 +80,9 @@ COPY = {
 }
 
 
-def render_report(rows, counts, now, language, *, html=False):
+def render_report(rows, counts, batches, now, language, *, html=False):
     if language == 'bilingual':
-        return '\n\n'.join(render_report(rows, counts, now, code, html=html) for code in ('zh', 'ru'))
+        return '\n\n'.join(render_report(rows, counts, batches, now, code, html=html) for code in ('zh', 'ru'))
     copy = COPY[language]
 
     def bold(text):
@@ -74,12 +93,17 @@ def render_report(rows, counts, now, language, *, html=False):
     sections = [f'🌉 {bold(copy["title"])}\n{date}']
     for transport, name in (('obfs4', 'obfs4'), ('vanilla', copy['vanilla'])):
         checks = [row for row in rows if row['transport'] == transport]
-        sections.append('\n'.join([bold(name), *_transport_summary(checks, copy, language)]))
+        lines = [bold(name)]
+        if transport in batches:
+            lines.extend(_batch_summary(batches[transport], transport, copy, html=html))
+            lines.extend(('', bold(copy['all_checks'])))
+        lines.extend(_transport_summary(checks, copy, language))
+        sections.append('\n'.join(lines))
 
-    new_lines, batches = counts
-    activity = copy['counts'].format(new=new_lines, posted=batches,
+    new_lines, posted_batches = counts
+    activity = copy['counts'].format(new=new_lines, posted=posted_batches,
                                      bridge_line='bridge line' if new_lines == 1 else 'bridge lines',
-                                     batch='batch' if batches == 1 else 'batches')
+                                     batch='batch' if posted_batches == 1 else 'batches')
     feeds = (
         '<a href="https://t.me/tor_bridges">obfs4</a> · '
         f'<a href="https://t.me/vanilla_bridges">{copy["vanilla"]}</a>'
@@ -91,6 +115,18 @@ def render_report(rows, counts, now, language, *, html=False):
         f'📬 {bold(copy["get_bridges"])}\n{feeds}',
     ))
     return '\n\n'.join(sections)
+
+
+def _batch_summary(batch, transport, copy, *, html):
+    total = sum(batch.counts.values())
+    title = copy['latest_batch'].format(total=total, bridge='bridge' if total == 1 else 'bridges')
+    if html and batch.message_id is not None:
+        title = f'<a href="{FEED_URLS[transport]}/{batch.message_id}">{title}</a>'
+    outcomes = [
+        copy[f'batch_{status}'].format(count=batch.counts[status])
+        for status in ('connected', 'port_failed', 'tor_failed', 'pending') if batch.counts[status]
+    ]
+    return [f'📌 {title}', ' · '.join(outcomes)]
 
 
 def _transport_summary(checks, copy, language):

@@ -1,8 +1,55 @@
 """Persist scheduled bridge checks, results, and report receipts."""
+from collections import Counter
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from .bridge_db import utc_now
+
+
+RECHECK_SECONDS = 900
+
+
+@dataclass(frozen=True)
+class LatestBatchHealth:
+    message_id: int | None
+    counts: Counter
+
+
+def _latest_posts(db, until):
+    for channel in ('obfs4', 'vanilla'):
+        post = db.execute(
+            """SELECT id, channel, telegram_message_id, coalesce(sent_at,batch_at) AS posted_at
+               FROM publications WHERE channel=? AND state='sent' AND coalesce(sent_at,batch_at)<=?
+               ORDER BY posted_at DESC, id DESC LIMIT 1""",
+            (channel, until),
+        ).fetchone()
+        if post is not None:
+            yield post
+
+
+def schedule_latest(database, now=None):
+    """Keep the bridges in each channel's latest post checked after posting and daily."""
+    now = now or datetime.now(timezone.utc)
+    timestamp = now.isoformat(timespec='seconds')
+    cutoff = (now - timedelta(days=1)).isoformat(timespec='seconds')
+    retry_window = (now + timedelta(seconds=RECHECK_SECONDS)).isoformat(timespec='seconds')
+    with database.connect(write=True) as db:
+        for post in _latest_posts(db, timestamp):
+            db.execute(
+                """INSERT INTO bridge_check_schedules (bridge_id, next_check_at)
+                   SELECT b.id, ?
+                   FROM publication_bridges pb JOIN bridges b ON b.id=pb.bridge_id
+                   WHERE pb.publication_id=? AND b.eligibility='approved'
+                     AND NOT EXISTS (
+                         SELECT 1 FROM bridge_checks
+                         WHERE bridge_id=b.id AND method='tcp' AND checked_at>=? AND checked_at<=?
+                     )
+                   ON CONFLICT(bridge_id) DO UPDATE SET next_check_at=excluded.next_check_at
+                   WHERE bridge_check_schedules.lease_token IS NULL
+                     AND bridge_check_schedules.next_check_at>?""",
+                (timestamp, post['id'], max(cutoff, post['posted_at']), timestamp, retry_window),
+            )
 
 
 def seed_recent(database, limit):
@@ -62,6 +109,21 @@ def record_check(database, bridge_id, token, method, result):
         )
 
 
+def previous_check_failed(database, bridge_id, token):
+    """Whether the preceding completed measurement in the last day was a failure."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec='seconds')
+    with database.connect() as db:
+        row = db.execute(
+            """SELECT coalesce(tor.result, tcp.result) AS outcome
+               FROM bridge_checks tcp LEFT JOIN bridge_checks tor ON tor.run_id=tcp.run_id AND tor.method='tor'
+               WHERE tcp.bridge_id=? AND tcp.method='tcp' AND tcp.run_id!=? AND tcp.checked_at>=?
+                 AND (tcp.result IN ('failed', 'timeout') OR tor.result IN ('ok', 'failed', 'timeout'))
+               ORDER BY tcp.checked_at DESC, tcp.id DESC LIMIT 1""",
+            (bridge_id, token, cutoff),
+        ).fetchone()
+    return row is not None and row['outcome'] in ('failed', 'timeout')
+
+
 def finish_check(database, bridge_id, token, *, retry_after=None):
     with database.connect(write=True) as db:
         schedule = db.execute(
@@ -106,7 +168,27 @@ def report_snapshot(database, now):
                       (SELECT count(*) FROM publications WHERE state='sent' AND sent_at>=? AND sent_at<=?)""",
             (since, until, since, until),
         ).fetchone()
-    return stats, counts
+        batches = {}
+        for post in _latest_posts(db, until):
+            results = db.execute(
+                """SELECT CASE WHEN tcp.result IN ('failed', 'timeout') THEN 'port_failed'
+                               WHEN tor.result='ok' THEN 'connected'
+                               WHEN tor.result IN ('failed', 'timeout') THEN 'tor_failed'
+                               ELSE 'pending' END AS outcome
+                   FROM publication_bridges pb
+                   LEFT JOIN bridge_checks tcp ON tcp.id=(
+                       SELECT id FROM bridge_checks
+                       WHERE bridge_id=pb.bridge_id AND method='tcp' AND checked_at>=? AND checked_at<=?
+                       ORDER BY checked_at DESC, id DESC LIMIT 1
+                   )
+                   LEFT JOIN bridge_checks tor ON tor.run_id=tcp.run_id AND tor.method='tor' AND tor.checked_at<=?
+                   WHERE pb.publication_id=?""",
+                (max(since, post['posted_at']), until, until, post['id']),
+            )
+            batches[post['channel']] = LatestBatchHealth(
+                post['telegram_message_id'], Counter(row['outcome'] for row in results)
+            )
+    return stats, counts, batches
 
 
 def reserve_report(database, day, channel, *, language='en'):

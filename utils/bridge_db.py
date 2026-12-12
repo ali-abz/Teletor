@@ -264,15 +264,25 @@ class BridgeDatabase:
                     (publication['id'],),
                 )
                 bridges = db.execute(
-                    """SELECT pb.bridge_id AS id, pb.position FROM publication_bridges pb
+                    """WITH recent AS (
+                           SELECT tcp.bridge_id, tor.result IS 'ok' AS connected,
+                                  row_number() OVER (
+                                      PARTITION BY tcp.bridge_id ORDER BY tcp.checked_at DESC, tcp.id DESC
+                                  ) AS rank
+                           FROM bridge_checks tcp
+                           JOIN publication_bridges chosen ON chosen.bridge_id=tcp.bridge_id
+                           LEFT JOIN bridge_checks tor ON tor.run_id=tcp.run_id AND tor.method='tor'
+                           WHERE chosen.publication_id=? AND tcp.method='tcp' AND tcp.checked_at>=?
+                             AND (tcp.result IN ('failed','timeout') OR tor.result IN ('ok','failed','timeout'))
+                       )
+                       SELECT pb.bridge_id AS id, pb.position FROM publication_bridges pb
+                       LEFT JOIN recent newest ON newest.bridge_id=pb.bridge_id AND newest.rank=1
+                       LEFT JOIN recent previous ON previous.bridge_id=pb.bridge_id AND previous.rank=2
                        WHERE pb.publication_id = ?
-                       ORDER BY coalesce((
-                           SELECT tor.result = 'ok' FROM bridge_checks tcp
-                           LEFT JOIN bridge_checks tor ON tor.run_id = tcp.run_id AND tor.method = 'tor'
-                           WHERE tcp.bridge_id = pb.bridge_id AND tcp.method = 'tcp' AND tcp.checked_at >= ?
-                           ORDER BY tcp.checked_at DESC, tcp.id DESC LIMIT 1
-                       ), 0) DESC, pb.position""",
-                    (publication['id'], health_cutoff),
+                       ORDER BY CASE WHEN newest.connected=1 THEN 1
+                                     WHEN newest.connected=0 AND previous.connected=0 THEN -1
+                                     ELSE 0 END DESC, pb.position""",
+                    (publication['id'], health_cutoff, publication['id']),
                 ).fetchall()
                 if not bridges:
                     skip_reason = 'No eligible bridges'

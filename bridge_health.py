@@ -82,8 +82,8 @@ def send_public_reports(database, config, now):
     from pyrogram import Client
     from pyrogram.errors import RPCError
 
-    rows, counts = health_store.report_snapshot(database, now)
-    reports = {language: render_report(rows, counts, now, language, html=True) for language in REPORT_LANGUAGES}
+    snapshot = health_store.report_snapshot(database, now)
+    reports = {language: render_report(*snapshot, now, language, html=True) for language in REPORT_LANGUAGES}
     day = now.date().isoformat()
     success = True
     with Client(config.bot_session_name, workdir=str(DEFAULT_DB_PATH.parent)) as app:

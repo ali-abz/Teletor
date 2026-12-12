@@ -1,5 +1,5 @@
 import base64
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 import sys
@@ -19,6 +19,8 @@ CERT = base64.b64encode(bytes(range(52))).decode().rstrip('=')
 OBFS4 = f'obfs4 192.0.2.1:443 {"A" * 40} cert={CERT} iat-mode=1'
 BAD = OBFS4.replace(CERT, 'A')
 SECOND = OBFS4.replace('192.0.2.1:', '192.0.2.2:')
+THIRD = OBFS4.replace('192.0.2.1:', '192.0.2.3:')
+FOURTH = OBFS4.replace('192.0.2.1:', '192.0.2.4:')
 
 
 class BridgeHealthTest(unittest.TestCase):
@@ -27,6 +29,19 @@ class BridgeHealthTest(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.directory = Path(temporary.name)
         self.database = BridgeDatabase(self.directory / 'bridges.sqlite3')
+
+    def save_result(self, line, run, when, tcp, tor=None):
+        with self.database.connect(write=True) as db:
+            bridge_id = db.execute('SELECT id FROM bridges WHERE line=?', (line,)).fetchone()[0]
+            checks = [('tcp', tcp)]
+            if tor:
+                checks.append(('tor', tor))
+            db.executemany(
+                """INSERT INTO bridge_checks (run_id, bridge_id, method, result, checked_at, duration_ms)
+                   VALUES (?, ?, ?, ?, ?, 100)""",
+                ((run, bridge_id, method, result, when.isoformat(timespec='seconds'))
+                 for method, result in checks),
+            )
 
     def test_strict_certificate_and_scheduling(self):
         self.assertIsNone(parse_bridge(BAD, 'obfs4'))
@@ -127,6 +142,61 @@ class BridgeHealthTest(unittest.TestCase):
                    WHERE p.publication_id=? ORDER BY p.position""", (post_id,)
             ).fetchall()
         self.assertEqual([row['line'] for row in positions], lines)
+
+    def test_latest_sent_batch_rechecks_and_reports_only_fresh_results(self):
+        now = datetime.now(timezone.utc)
+        posted = now - timedelta(hours=1)
+        fresh = now - timedelta(minutes=5)
+        older = now - timedelta(hours=2)
+        self.database.import_archive([
+            ('obfs4', 'sent', 'old', older.isoformat(timespec='seconds'), OBFS4),
+            ('obfs4', 'sent', 'latest', posted.isoformat(timespec='seconds'), f'{OBFS4}\n{SECOND}\n{THIRD}\n{FOURTH}'),
+            ('vanilla', 'queued', 'queued', fresh.isoformat(timespec='seconds'), '192.0.2.5:443'),
+        ])
+        self.save_result(OBFS4, 'connected', fresh, 'ok', 'ok')
+        self.save_result(SECOND, 'tcp-failure', fresh, 'timeout')
+        self.save_result(THIRD, 'tor-failure', fresh, 'ok', 'timeout')
+        self.save_result(FOURTH, 'previous-success', older, 'ok', 'ok')
+        with self.database.connect(write=True) as db:
+            db.execute("UPDATE publications SET telegram_message_id=87 WHERE legacy_batch_id=2")
+            db.execute(
+                """INSERT INTO bridge_check_schedules (bridge_id, next_check_at, interval_seconds)
+                   SELECT id, ?, 86400 FROM bridges WHERE line=?""",
+                ((now + timedelta(hours=22)).isoformat(timespec='seconds'), FOURTH),
+            )
+        health_store.schedule_latest(self.database, now)
+        with self.database.connect() as db:
+            scheduled = db.execute(
+                'SELECT line, next_check_at FROM bridge_check_schedules JOIN bridges ON bridges.id=bridge_id'
+            ).fetchall()
+        self.assertEqual([tuple(row) for row in scheduled], [(FOURTH, now.isoformat(timespec='seconds'))])
+        report = compose_report(self.database, now, html=True)
+        self.assertIn('href="https://t.me/tor_bridges/87">Latest posted batch · 4 bridges</a>', report)
+        self.assertIn('1 connected to Tor · 1 couldn’t be reached on TCP · 1 couldn’t connect to Tor · '
+                      '1 awaiting a fresh check', report)
+
+    @patch('utils.bridge_health.tcp_check', return_value=Result('timeout', 30))
+    def test_first_failure_schedules_one_early_retry(self, tcp):
+        self.database.ingest_email_batch('obfs4', [('first', OBFS4)])
+        self.assertEqual(run_due_checks(self.database, self.directory, 3), 1)
+        with self.database.connect(write=True) as db:
+            scheduled, = db.execute('SELECT next_check_at FROM bridge_check_schedules').fetchone()
+            self.assertGreater(datetime.fromisoformat(scheduled) - datetime.now(timezone.utc), timedelta(minutes=14))
+            db.execute("UPDATE bridge_check_schedules SET next_check_at='2000-01-01T00:00:00+00:00'")
+        self.assertEqual(run_due_checks(self.database, self.directory, 3), 1)
+        self.assertEqual(tcp.call_count, 2)
+        with self.database.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM bridge_check_schedules').fetchone()[0], 0)
+
+    def test_only_repeat_failures_move_behind_unchecked_bridges(self):
+        now = datetime.now(timezone.utc)
+        self.database.ingest_email_batch('obfs4', [('batch', '\n'.join((OBFS4, SECOND, THIRD, FOURTH)))])
+        self.save_result(OBFS4, 'good', now, 'ok', 'ok')
+        self.save_result(SECOND, 'repeat-1', now - timedelta(minutes=20), 'ok', 'failed')
+        self.save_result(SECOND, 'repeat-2', now, 'timeout')
+        self.save_result(THIRD, 'single', now, 'timeout')
+        _, _, lines = self.database.claim_publication('obfs4')
+        self.assertEqual(lines, [OBFS4, THIRD, FOURTH, SECOND])
 
     def test_existing_report_migrates_to_per_language_receipts(self):
         database_path = self.directory / 'reports-v3.sqlite3'

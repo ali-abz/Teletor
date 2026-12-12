@@ -37,6 +37,8 @@ python3 bridge_health.py --report @teletor_debug_channel
 
 `--seed-recent` enrolls up to the requested number of recently published bridges per transport for daily rechecks. Use `--report` for the debug channel. Add `--language zh` or `--language ru` to preview a translation. The production job runs `--report-public` at 12:45 UTC and publishes three separate, silent posts to each configured bridge channel in Simplified Chinese, Russian, and English. All three use the same snapshot of the last 24 hours. Reports show aggregate checks and publication counts, without bridge lines. Teletor puts bridges with a recent successful bootstrap first within an outgoing batch and keeps other valid lines available. The report distinguishes port reachability from Tor bootstrap, and results can vary across users' networks.
 
+The worker also schedules the bridges in each channel's latest posted batch. The report gives that exact batch its own summary, using checks from the last 24 hours taken after it was posted. It links to the original post when its Telegram message ID is available. The first failure in a streak is retried after 15 minutes. Two recent completed failures move a bridge lower in future batches, with other valid entries still available. Checks from one server can give different results from a subscriber's network.
+
 ## Import a legacy archive
 
 Run the importer against a local copy of the archive. It reads timestamp-named bridge files, validates each line for the source channel, and commits the import as one transaction. Repeating the same import does not duplicate rows. The importer can run without the private config or Telegram dependencies.
