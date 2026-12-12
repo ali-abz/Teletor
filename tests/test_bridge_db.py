@@ -12,6 +12,8 @@ from utils.extract_bridges import extract_from_directory, parse_bridge
 FINGERPRINT = 'A' * 40
 VANILLA = f'192.0.2.1:443 {FINGERPRINT}'
 OBFS4 = f'obfs4 {VANILLA} cert=example iat-mode=1'
+SECOND_OBFS4 = OBFS4.replace('192.0.2.1:', '192.0.2.2:')
+THIRD_OBFS4 = OBFS4.replace('192.0.2.1:', '192.0.2.3:')
 STRIPPED = OBFS4.removeprefix('obfs4 ')
 
 
@@ -73,8 +75,8 @@ class BridgeDatabaseTest(unittest.TestCase):
         self.assertEqual(self.rows('PRAGMA foreign_key_check'), [])
 
     def test_uncertain_publication_blocks_retry_until_reconciled(self):
-        for number in range(2):
-            self.database.ingest_email_batch('obfs4', [(f'fixture:{number}', OBFS4)])
+        self.database.ingest_email_batch('obfs4', [('fixture:1', OBFS4)])
+        self.database.ingest_email_batch('obfs4', [('fixture:2', SECOND_OBFS4)])
         publication, _, lines = self.database.claim_publication('obfs4')
         self.assertEqual(lines, [OBFS4])
         self.assertIsNone(self.database.claim_publication('obfs4'))
@@ -83,6 +85,38 @@ class BridgeDatabaseTest(unittest.TestCase):
         self.database.finish_publication(publication, 'sent', message_id=42)
         self.assertEqual(self.rows("SELECT telegram_message_id FROM publications WHERE state = 'sent'"), [(42,)])
         self.assertIsNotNone(self.database.claim_publication('obfs4'))
+
+    def test_reordered_set_is_suppressed_but_an_added_bridge_queues(self):
+        initial = f'{OBFS4}\n{SECOND_OBFS4}'
+        reordered = f'{SECOND_OBFS4}\n{OBFS4}'
+        self.database.ingest_email_batch('obfs4', [('mail:1', initial)])
+        self.database.ingest_email_batch('obfs4', [('mail:2', reordered)])
+        self.assertEqual(self.rows('SELECT state FROM publications'), [('queued',)])
+
+        post_id, _, lines = self.database.claim_publication('obfs4')
+        self.assertEqual(lines, [OBFS4, SECOND_OBFS4])
+        self.database.finish_publication(post_id, 'sent', message_id=42)
+        self.database.ingest_email_batch('obfs4', [('mail:3', reordered)])
+        self.assertIsNone(self.database.claim_publication('obfs4'))
+
+        self.database.ingest_email_batch('obfs4', [('mail:4', f'{reordered}\n{THIRD_OBFS4}')])
+        _, _, lines = self.database.claim_publication('obfs4')
+        self.assertEqual(lines, [SECOND_OBFS4, OBFS4, THIRD_OBFS4])
+        self.assertEqual(self.rows('SELECT count(*) FROM ingest_batches'), [(4,)])
+
+    def test_existing_queue_is_rechecked_after_filtering_ineligible_bridges(self):
+        self.database.import_archive(iter([
+            ('obfs4', 'sent', 'old:1', '2026-01-01T00:00:00+00:00', f'{OBFS4}\n{SECOND_OBFS4}'),
+            ('obfs4', 'queued', 'old:2', '2026-01-02T00:00:00+00:00',
+             f'{SECOND_OBFS4}\n{THIRD_OBFS4}\n{OBFS4}'),
+            ('obfs4', 'queued', 'old:3', '2026-01-03T00:00:00+00:00', SECOND_OBFS4),
+        ]))
+        with self.database.connect(write=True) as db:
+            db.execute("UPDATE bridges SET eligibility = 'retired' WHERE line = ?", (THIRD_OBFS4,))
+        _, _, lines = self.database.claim_publication('obfs4')
+        self.assertEqual(lines, [SECOND_OBFS4])
+        self.assertEqual(self.rows("SELECT last_error, attempt_count FROM publications WHERE state = 'failed'"),
+                         [('Duplicate bridge set', 0)])
 
     def test_invalid_archive_rolls_back_all_rows(self):
         with self.assertRaises(sqlite3.IntegrityError):

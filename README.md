@@ -69,6 +69,8 @@ PRAGMA foreign_key_check;
 
 Existing deployments can keep their legacy directory settings. Any pending spool files in those directories are committed to SQLite before being archived. `just_get_bridges.py` sends requests on request-only schedules. `broadcast_iat_bridges.py` uses sent obfs4 batches for its weekly roundup. `replace_bridges.py` uses the latest eligible obfs4 entries from sent history and writes them to the host's Tor configuration.
 
+Teletor compares complete bridge sets within each channel and ignores line order. New replies are recorded even when their set matches a pending or sent post. Before sending, Teletor compares the final eligible set with sent history to catch duplicates already in the queue. Those rows get a terminal `failed` state with the reason `Duplicate bridge set` and no send attempt. A different set can still be published, including a batch that adds one bridge to a previously sent set.
+
 When a send may have reached Telegram but its result was lost, Teletor marks the publication `uncertain` and holds that channel's queue. Check Telegram for the attempted post. If it exists, record its Telegram message ID and UTC send time and set the publication to `sent`. If you confirm it was never posted, set the publication back to `queued`.
 
 Run the offline regression tests with `python3 -m unittest discover -s tests`.

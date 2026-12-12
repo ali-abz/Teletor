@@ -2,6 +2,7 @@
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+from itertools import groupby
 from pathlib import Path
 
 from .extract_bridges import parse_bridge
@@ -95,6 +96,30 @@ class BridgeDatabase:
             ((publication, bridge_id, position) for position, bridge_id in enumerate(bridge_ids)),
         )
 
+    def _has_matching_publication(self, db, channel, bridge_ids, *, include_queued=False):
+        bridge_ids = set(bridge_ids)
+        if not bridge_ids:
+            return False
+
+        # An identical set must contain this bridge. Compare all members of
+        # each candidate so a shared bridge or a subset cannot block a post.
+        candidates = db.execute(
+            """SELECT p.id AS publication_id, pb.bridge_id
+               FROM publications p JOIN publication_bridges pb ON pb.publication_id = p.id
+               WHERE p.channel = ?
+                 AND (p.state IN ('sending', 'uncertain', 'sent') OR (? AND p.state = 'queued'))
+                 AND EXISTS (
+                     SELECT 1 FROM publication_bridges
+                     WHERE publication_id = p.id AND bridge_id = ?
+                 )
+               ORDER BY p.id""",
+            (channel, include_queued, min(bridge_ids)),
+        )
+        return any(
+            {row['bridge_id'] for row in members} == bridge_ids
+            for _, members in groupby(candidates, key=lambda row: row['publication_id'])
+        )
+
     def ingest_email_batch(self, transport, emails):
         now = utc_now()
         with self.connect(write=True) as db:
@@ -102,7 +127,8 @@ class BridgeDatabase:
             for source_key, text in emails:
                 _, ids = self._ingest(db, transport, source_key, text, now, 'approved')
                 bridge_ids.update(dict.fromkeys(ids))
-            self._queue(db, transport, bridge_ids, now, 'queued')
+            if not self._has_matching_publication(db, transport, bridge_ids, include_queued=True):
+                self._queue(db, transport, bridge_ids, now, 'queued')
 
     def seen_mail_keys(self, transport):
         with self.connect() as db:
@@ -156,14 +182,20 @@ class BridgeDatabase:
                        AND bridge_id IN (SELECT id FROM bridges WHERE eligibility != 'approved')''',
                     (publication['id'],),
                 )
-                lines = [row[0] for row in db.execute(
-                    '''SELECT b.line FROM publication_bridges pb JOIN bridges b ON b.id = pb.bridge_id
+                bridges = db.execute(
+                    '''SELECT b.id, b.line FROM publication_bridges pb JOIN bridges b ON b.id = pb.bridge_id
                        WHERE pb.publication_id = ? ORDER BY pb.position''', (publication['id'],),
-                )]
-                if not lines:
+                ).fetchall()
+                if not bridges:
+                    skip_reason = 'No eligible bridges'
+                elif self._has_matching_publication(db, channel, (row['id'] for row in bridges)):
+                    skip_reason = 'Duplicate bridge set'
+                else:
+                    skip_reason = None
+                if skip_reason:
                     db.execute(
-                        "UPDATE publications SET state = 'failed', last_error = 'No eligible bridges' WHERE id = ?",
-                        (publication['id'],),
+                        "UPDATE publications SET state = 'failed', last_error = ? WHERE id = ?",
+                        (skip_reason, publication['id']),
                     )
                     continue
 
@@ -172,7 +204,7 @@ class BridgeDatabase:
                        attempt_count = attempt_count + 1, last_error = NULL WHERE id = ?""",
                     (utc_now(), publication['id']),
                 )
-                return publication['id'], publication['batch_at'], lines
+                return publication['id'], publication['batch_at'], [row['line'] for row in bridges]
 
     def finish_publication(self, publication_id, state, *, message_id=None, error=None):
         with self.connect(write=True) as db:
