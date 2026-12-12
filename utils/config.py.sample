@@ -9,32 +9,18 @@ vanilla_channel = '@vanilla_bridges'
 
 _base_dir = Path(__file__).resolve().parents[1]
 bridge_db_path = _base_dir / 'bridges.sqlite3'
+bridge_reply_address = 'bridges@torproject.org'
 
 
-def _spool(transport):
-    base = _base_dir / 'mail_spool' / transport
-    return {
-        'base': base,
-        'new_emails': base / 'new_emails',
-        'read_emails': base / 'read_emails',
-        'sent': base / 'read',  # legacy setting expected by Account
-    }
-
-
-obfs4_dirs = _spool('obfs4')
-vanilla_dirs = _spool('vanilla')
-
-
-def _account(username, password, command, directories):
+def _account(username, password, command):
     return {
         'username': username,
         'password': password,
         'msg': f'From: {username}\r\nTo: bridges@torproject.org\r\n\r\n{command}\r\n',
-        'directories': directories,
     }
 
 
-obfs4_1 = _account('mail1@gmail.com', '', 'get transport obfs4', obfs4_dirs)
-obfs4_2 = _account('mail2@gmail.com', '', 'get transport obfs4', obfs4_dirs)
-obfs4_3 = _account('mail3@gmail.com', '', 'get transport obfs4', obfs4_dirs)
-vanilla_1 = _account('mail4@gmail.com', '', 'get transport', vanilla_dirs)
+obfs4_1 = _account('mail1@gmail.com', '', 'get transport obfs4')
+obfs4_2 = _account('mail2@gmail.com', '', 'get transport obfs4')
+obfs4_3 = _account('mail3@gmail.com', '', 'get transport obfs4')
+vanilla_1 = _account('mail4@gmail.com', '', 'get transport')

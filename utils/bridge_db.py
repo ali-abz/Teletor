@@ -104,6 +104,13 @@ class BridgeDatabase:
                 bridge_ids.update(dict.fromkeys(ids))
             self._queue(db, transport, bridge_ids, now, 'queued')
 
+    def seen_mail_keys(self, transport):
+        with self.connect() as db:
+            return {row[0] for row in db.execute(
+                "SELECT source_key FROM ingest_batches WHERE transport = ? AND source_key LIKE 'imap:%'",
+                (transport,),
+            )}
+
     def import_archive(self, files):
         with self.connect(write=True) as db:
             for transport, state, source_key, timestamp, text in files:

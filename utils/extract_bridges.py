@@ -66,6 +66,8 @@ def extract_from_directory(database, directories, transport):
     """Commit spool files before archiving them, then queue one post for the batch."""
     pending = Path(directories['new_emails'])
     archive = Path(directories['read_emails'])
+    if not pending.is_dir():
+        return
     files = sorted(path for path in pending.iterdir() if path.is_file())
     if not files:
         return

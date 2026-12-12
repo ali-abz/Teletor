@@ -1,120 +1,63 @@
-import smtplib
-from time import sleep
+"""Send bridge requests and read replies from Gmail."""
 import email
+import hashlib
 import imaplib
-import os
+import smtplib
+import ssl
+from email import policy
+from email.utils import parseaddr
+from time import sleep
+
+
+BRIDGE_ADDRESS = 'bridges@torproject.org'
 
 
 def send_mail(username, password, msg):
-    """Send an email to BridgesDB."""
-    BridgesDB = 'bridges@torproject.org'
-    gmail_smtp_server = 'smtp.gmail.com'
-    
-    print(f'sending email via: {username}')
-
-    server = smtplib.SMTP(gmail_smtp_server, 587)
-    server.ehlo()
-    server.starttls()
-    server.ehlo()
-
-    server.login(username, password)
-    server.sendmail(
-        from_addr=username,
-        to_addrs=BridgesDB,
-        msg=msg
-    )
-
-    server.quit()
-
-    print('sleeping for 5 seconds...')
+    """Send an email to the Tor Project bridge distributor."""
+    with smtplib.SMTP('smtp.gmail.com', 587, timeout=30) as server:
+        server.ehlo()
+        server.starttls(context=ssl.create_default_context())
+        server.ehlo()
+        server.login(username, password)
+        server.sendmail(username, [BRIDGE_ADDRESS], msg)
     sleep(5)
 
 
-def _save_mail(email_data, uid, username, directory):
-    """
-    Save the given mail as plain text.
-
-    remove headers and attachments of the mail and only keeps the plain text.
-    Return: name of the file containing the plain text.
-    """
-    # email_data is a HUGE piece of mess and I don't understand its structure
-    # so here we are following the instructions on internet!
-
-    # fetch the email body (RFC822) for the given email_date
-    raw_email = email_data[0][1]
-    raw_email_string = raw_email.decode('utf-8')
-    email_message = email.message_from_string(raw_email_string)
-
-    # this will loop through all the available multiparts in mail.
-    # we only care about its plain text. other parts are ignored.
-    for part in email_message.walk():
-        # ignore attachments/html
-        if part.get_content_type() == "text/plain":
-            body = part.get_payload(decode=True)
-            save_string = f'{username}-{uid}.email'
-            full_path = os.path.join(directory, save_string)
-
-            # location on disk
-            my_file = open(full_path, 'w')
-            my_file.write(body.decode('utf-8'))
-            my_file.close()
-
-            print(f'Mail saved as: {full_path}')
-            return
+def _require_ok(result, action):
+    status, data = result
+    if status != 'OK':
+        raise RuntimeError(f'IMAP could not {action}')
+    return data
 
 
-def receive_all_mails_for_user(username, password, directory):
-    """
-    Receive and save all the new mails belonging to the user.
+def _reply_body(message):
+    parts = (
+        part.get_content() for part in message.walk()
+        if part.get_content_type() == 'text/plain' and part.get_content_disposition() != 'attachment'
+    )
+    return '\n'.join(parts)
 
-    delete mails after saving them.
-    """
-    # with the help of:
-    # http://www.vineetdhanawat.com/blog/2012/06/how-to-extract-email-gmail-\
-    # contents-as-text-using-imaplib-via-imap-in-python-3/
 
-    gmail_imap_server = 'imap.gmail.com'
-    mail = imaplib.IMAP4_SSL(gmail_imap_server)
+def receive_bridge_replies(username, password, transport, seen_keys, reply_address=BRIDGE_ADDRESS):
+    """Yield stable source keys and plain text from new, matching replies."""
+    with imaplib.IMAP4_SSL('imap.gmail.com', ssl_context=ssl.create_default_context(), timeout=30) as mail:
+        _require_ok(mail.login(username, password), 'log in')
+        _require_ok(mail.select('INBOX', readonly=True), 'open the inbox')
+        _, uidvalidity = mail.response('UIDVALIDITY')
+        if not uidvalidity or not uidvalidity[0]:
+            raise RuntimeError('IMAP inbox did not provide UIDVALIDITY')
+        mailbox = hashlib.sha256(username.lower().encode()).hexdigest()
+        prefix = f'imap:{transport}:{mailbox}:{uidvalidity[0].decode("ascii")}:'
+        uids = _require_ok(mail.uid('SEARCH', None, 'FROM', reply_address), 'find bridge replies')
 
-    # mail.login() will return a tuple including the logging result and the
-    # email we logged to.
-    # we will ignore that email address as we already know it
-    result, _ = mail.login(username, password)
-    assert (result == 'OK'), f'Cannot log into {username}'
-    print(f'logged in: {username}')
-
-    # connecting to inbox. inbox is one of many lables we can access.
-    result, _ = mail.select('inbox')
-    assert (result == 'OK'), f'Cannot access inbox for {username}'
-    print(f'inbox access granted for {username}')
-
-    # search inbox for all available emails.
-    # data is a list that contains a byte literal. this byte literal
-    # contains our email unique ids in a space-separated format
-    # for instance: [b'72 73 74 75 76']
-    # so an instance of ids would be like: [b'72', b'73', b'74', b'75', b'76']
-    result, data = mail.uid('search', None, "ALL")
-    assert (result == 'OK'), f'Cannot search the inbox for {username}'
-    assert (isinstance(data, list)), \
-        f'data was expected to be a list, got {type(data)}'
-    ids = data[0].split()
-
-    if ids == []:
-        print(f'No new mail for {username}')
-        return
-
-    # fetch the mail in RFC822 format.
-    # save all the mails in inbox as plain text and then, delete them
-    for uid in ids:
-        result, email_data = mail.uid('fetch', uid, '(RFC822)')
-        assert (result == 'OK'), f'Cannot fetch email uid: {uid}'
-        _save_mail(email_data, uid, username, directory)
-
-        # delete mail permanently
-        result, _ = mail.uid('STORE', uid, '+FLAGS', '(\Deleted)')
-        if result == 'OK':
-            print(f'Deleted {uid} from server.')
-        else:
-            print(f'Failed to delete {uid} from server!')
-
-    mail.close()
+        for uid in b' '.join(value for value in uids if value).split():
+            key = prefix + uid.decode('ascii')
+            if key in seen_keys:
+                continue
+            response = _require_ok(mail.uid('FETCH', uid, '(BODY.PEEK[])'), 'fetch a bridge reply')
+            raw = next((item[1] for item in response if isinstance(item, tuple)), None)
+            if raw is None:
+                continue  # the reply was removed between search and fetch
+            message = email.message_from_bytes(raw, policy=policy.default)
+            if parseaddr(message.get('From', ''))[1].casefold() == reply_address.casefold():
+                yield key, _reply_body(message)
