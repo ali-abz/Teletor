@@ -24,7 +24,7 @@ Timestamps are stored in UTC. The parsed bridge configuration identifies what wa
 
 ## Bridge health reports
 
-`bridge_check_schedules` tracks due probes and optional recheck intervals. Each new bridge from email gets one check automatically. `bridge_checks` records each TCP and Tor attempt with its result, duration, and Tor bootstrap progress when available. `bridge_health_reports` records each day's aggregate report separately for each channel.
+`bridge_check_schedules` tracks due probes and optional recheck intervals. Each new bridge from email gets one check automatically. `bridge_checks` records each TCP and Tor attempt with its result, duration, and Tor bootstrap progress when available. `bridge_health_reports` records each day's aggregate report separately by channel and language.
 
 Run the probe worker on its own schedule. It tries a short TCP connection to the public address and port, then starts an isolated Tor client with that one bridge if TCP succeeds. A successful Tor check means the client reached 100% bootstrap from this server. Install `tor` and `lyrebird` or `obfs4proxy` on PATH, or provide their directory with `--tools-dir`. The worker defaults to the repository's private `.health-tools/` directory and covers up to three due bridges per run.
 
@@ -35,7 +35,7 @@ python3 bridge_health.py --preview
 python3 bridge_health.py --report @teletor_debug_channel
 ```
 
-`--seed-recent` enrolls up to the requested number of recently published bridges per transport for daily rechecks. Use `--report` for the debug channel. Add `--bilingual` to a preview or debug report to see the Simplified Chinese and Russian format. The production job runs `--report-public` at 12:45 UTC and publishes one bilingual copy to each configured bridge channel. The report shows the last 24 hours of aggregate checks and publication counts. It contains no bridge lines. Teletor puts bridges with a recent successful bootstrap first within an outgoing batch and keeps other valid lines available. The report distinguishes port reachability from Tor bootstrap, and results can vary across users' networks.
+`--seed-recent` enrolls up to the requested number of recently published bridges per transport for daily rechecks. Use `--report` for the debug channel. Add `--language zh` or `--language ru` to preview a translation. The production job runs `--report-public` at 12:45 UTC and publishes three separate, silent posts to each configured bridge channel in Simplified Chinese, Russian, and English. All three use the same snapshot of the last 24 hours. Reports show aggregate checks and publication counts, without bridge lines. Teletor puts bridges with a recent successful bootstrap first within an outgoing batch and keeps other valid lines available. The report distinguishes port reachability from Tor bootstrap, and results can vary across users' networks.
 
 ## Import a legacy archive
 

@@ -51,7 +51,7 @@ class BridgeHealthTest(unittest.TestCase):
             )
         database = BridgeDatabase(database_path)
         with database.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 4)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 5)
             self.assertEqual(db.execute('SELECT eligibility FROM bridges').fetchone()[0], 'review')
 
     def test_bad_rows_added_after_migration_are_filtered_before_sending(self):
@@ -89,10 +89,14 @@ class BridgeHealthTest(unittest.TestCase):
         formatted = compose_report(self.database, datetime.now(timezone.utc), html=True)
         self.assertIn('<b>Teletor Bridge Health</b>', formatted)
         self.assertIn('<a href="https://t.me/tor_bridges">obfs4</a>', formatted)
-        bilingual = compose_report(self.database, datetime.now(timezone.utc), html=True, bilingual=True)
-        self.assertIn('成功连接 Tor：1 个，共测试 1 个', bilingual)
-        self.assertIn('К Tor подключились 1 из 1 проверенных', bilingual)
-        self.assertIn('TCP 端口有响应：1 个，共检查 2 个', bilingual)
+        chinese = compose_report(self.database, datetime.now(timezone.utc), html=True, language='zh')
+        russian = compose_report(self.database, datetime.now(timezone.utc), html=True, language='ru')
+        self.assertIn('成功连接 Tor：1 个，共测试 1 个', chinese)
+        self.assertIn('TCP 端口有响应：1 个，共检查 2 个', chinese)
+        self.assertIn('К Tor подключились 1 из 1 проверенных', russian)
+        self.assertIn('На проверку порта ответили 1 из 2 (TCP)', russian)
+        self.assertNotIn('К Tor подключились', chinese)
+        self.assertNotIn('成功连接', russian)
 
     def test_report_distinguishes_pending_tor_result_from_no_reachable_bridges(self):
         self.database.ingest_email_batch('obfs4', [('mail:obfs4', OBFS4)])
@@ -124,7 +128,7 @@ class BridgeHealthTest(unittest.TestCase):
             ).fetchall()
         self.assertEqual([row['line'] for row in positions], lines)
 
-    def test_existing_report_migrates_to_per_channel_receipts(self):
+    def test_existing_report_migrates_to_per_language_receipts(self):
         database_path = self.directory / 'reports-v3.sqlite3'
         day = '2026-01-01'
         with sqlite3.connect(database_path) as db:
@@ -135,26 +139,29 @@ class BridgeHealthTest(unittest.TestCase):
 
         database = BridgeDatabase(database_path)
         self.assertFalse(health_store.reserve_report(database, day, '@debug'))
-        self.assertTrue(health_store.reserve_report(database, day, '@tor_bridges'))
-        self.assertTrue(health_store.reserve_report(database, day, '@vanilla_bridges'))
-        health_store.finish_report(database, day, '@tor_bridges', 12)
+        self.assertTrue(health_store.reserve_report(database, day, '@tor_bridges', language='zh'))
+        self.assertTrue(health_store.reserve_report(database, day, '@tor_bridges', language='ru'))
+        self.assertTrue(health_store.reserve_report(database, day, '@vanilla_bridges', language='zh'))
+        self.assertFalse(health_store.reserve_report(database, day, '@tor_bridges', language='zh'))
+        health_store.finish_report(database, day, '@tor_bridges', 12, language='zh')
         with database.connect() as db:
             rows = db.execute(
-                'SELECT channel, state, telegram_message_id FROM bridge_health_reports ORDER BY channel'
+                'SELECT channel, language, state, telegram_message_id FROM bridge_health_reports ORDER BY channel, language'
             ).fetchall()
         self.assertEqual([tuple(row) for row in rows], [
-            ('@debug', 'sent', 11),
-            ('@tor_bridges', 'sent', 12),
-            ('@vanilla_bridges', 'sending', None),
+            ('@debug', 'en', 'sent', 11),
+            ('@tor_bridges', 'ru', 'sending', None),
+            ('@tor_bridges', 'zh', 'sent', 12),
+            ('@vanilla_bridges', 'zh', 'sending', None),
         ])
 
-    def test_public_report_goes_to_both_configured_feeds_once(self):
+    def test_public_report_goes_to_both_configured_feeds_once_per_language(self):
         config = SimpleNamespace(obfs_channel=-1001, vanilla_channel=-1002, bot_session_name='fixture')
         ids = {'@tor_bridges': -1001, '@vanilla_bridges': -1002}
         client = MagicMock()
         app = client.return_value.__enter__.return_value
         app.get_chat.side_effect = lambda name: SimpleNamespace(id=ids[name], username=name[1:], type='channel')
-        app.send_message.side_effect = [SimpleNamespace(id=31), SimpleNamespace(id=32)]
+        app.send_message.side_effect = [SimpleNamespace(id=number) for number in range(31, 37)]
         fake_modules = {
             'pyrogram': SimpleNamespace(Client=client),
             'pyrogram.enums': SimpleNamespace(ChatType=SimpleNamespace(CHANNEL='channel'),
@@ -165,5 +172,10 @@ class BridgeHealthTest(unittest.TestCase):
         with patch.dict(sys.modules, fake_modules):
             self.assertTrue(send_public_reports(self.database, config, now))
             self.assertTrue(send_public_reports(self.database, config, now))
-        self.assertEqual([call.args[0] for call in app.send_message.call_args_list], [-1001, -1002])
-        self.assertIn('网桥状态 / Проверка мостов', app.send_message.call_args.args[1])
+        messages = app.send_message.call_args_list
+        self.assertEqual([call.args[0] for call in messages], [-1001] * 3 + [-1002] * 3)
+        for offset in (0, 3):
+            self.assertIn('网桥状态', messages[offset].args[1])
+            self.assertIn('Проверка мостов', messages[offset + 1].args[1])
+            self.assertIn('Teletor Bridge Health', messages[offset + 2].args[1])
+        self.assertTrue(all(call.kwargs['disable_notification'] for call in messages))

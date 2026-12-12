@@ -109,20 +109,20 @@ def report_snapshot(database, now):
     return stats, counts
 
 
-def reserve_report(database, day, channel):
+def reserve_report(database, day, channel, *, language='en'):
     with database.connect(write=True) as db:
         return bool(db.execute(
-            """INSERT INTO bridge_health_reports (report_date, channel, attempted_at, state)
-               VALUES (?, ?, ?, 'sending') ON CONFLICT(report_date, channel) DO NOTHING""",
-            (day, channel.casefold(), utc_now()),
+            """INSERT INTO bridge_health_reports (report_date, channel, language, attempted_at, state)
+               VALUES (?, ?, ?, ?, 'sending') ON CONFLICT(report_date, channel, language) DO NOTHING""",
+            (day, channel.casefold(), language, utc_now()),
         ).rowcount)
 
 
-def finish_report(database, day, channel, message_id=None):
+def finish_report(database, day, channel, message_id=None, *, language='en'):
     state = 'sent' if message_id is not None else 'uncertain'
     with database.connect(write=True) as db:
         db.execute(
             """UPDATE bridge_health_reports SET state=?, telegram_message_id=?
-               WHERE report_date=? AND channel=? AND state='sending'""",
-            (state, message_id, day, channel.casefold()),
+               WHERE report_date=? AND channel=? AND language=? AND state='sending'""",
+            (state, message_id, day, channel.casefold(), language),
         )

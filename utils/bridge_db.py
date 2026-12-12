@@ -59,7 +59,30 @@ class BridgeDatabase:
                     db.execute('DROP TABLE bridge_health_reports')
                     db.execute('ALTER TABLE bridge_health_reports_v4 RENAME TO bridge_health_reports')
                     db.execute('PRAGMA user_version = 4')
-            elif version != 4:
+                db.commit()
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version == 4:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('PRAGMA user_version').fetchone()[0] == 4:
+                    db.execute("""CREATE TABLE bridge_health_reports_v5 (
+                                      report_date TEXT NOT NULL,
+                                      channel TEXT NOT NULL,
+                                      language TEXT NOT NULL CHECK (language IN ('en', 'zh', 'ru', 'bilingual')),
+                                      attempted_at TEXT NOT NULL,
+                                      state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'uncertain')),
+                                      telegram_message_id INTEGER,
+                                      PRIMARY KEY (report_date, channel, language)
+                                  )""")
+                    db.execute("""INSERT INTO bridge_health_reports_v5
+                                  SELECT report_date, channel,
+                                         CASE WHEN channel IN ('@tor_bridges', '@vanilla_bridges')
+                                              THEN 'bilingual' ELSE 'en' END,
+                                         attempted_at, state, telegram_message_id
+                                  FROM bridge_health_reports""")
+                    db.execute('DROP TABLE bridge_health_reports')
+                    db.execute('ALTER TABLE bridge_health_reports_v5 RENAME TO bridge_health_reports')
+                    db.execute('PRAGMA user_version = 5')
+            elif version != 5:
                 raise ValueError(f'Unsupported bridge database schema version: {version}')
 
     @contextmanager
