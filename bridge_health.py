@@ -9,45 +9,74 @@ from utils.bridge_db import BridgeDatabase, DEFAULT_DB_PATH
 from utils import bridge_health, health_store
 
 
-def compose_report(database, now):
+def compose_report(database, now, *, html=False):
     rows, counts = health_store.report_snapshot(database, now)
-    sections = [f'Teletor bridge health · {now:%d %b %Y}', 'Last 24 hours · one network vantage point']
-    for transport in ('obfs4', 'vanilla'):
-        results = Counter((row['method'], row['result']) for row in rows if row['transport'] == transport)
-        tcp_attempts = sum(results['tcp', status] for status in ('ok', 'failed', 'timeout'))
-        tor_attempts = sum(results['tor', status] for status in ('ok', 'failed', 'timeout'))
-        if not tcp_attempts:
-            sections.append(f'{transport}: no TCP checks recorded')
-            continue
-        reachable = results['tcp', 'ok']
-        bootstrapped = results['tor', 'ok']
-        line = f'{transport}: TCP reachable {reachable}/{tcp_attempts}'
-        if tor_attempts:
-            line += f' · Tor connected {bootstrapped}/{tor_attempts} tested'
-        else:
-            line += ' · no Tor bootstrap results'
-        sections.append(line)
-    successful_times = [row['duration_ms'] for row in rows if row['method'] == 'tor' and row['result'] == 'ok']
-    if successful_times:
-        sections.append(f'Median successful Tor bootstrap: {median(successful_times) / 1000:.1f} s')
+
+    def bold(text):
+        return f'<b>{text}</b>' if html else text
+
+    title = bold('Teletor Bridge Health')
+    date = f'{now.day} {now:%B %Y} · Last 24 hours'
+    sections = [f'🌉 {title}\n{date}']
+    for transport, name in (('obfs4', 'obfs4'), ('vanilla', 'Vanilla')):
+        checks = [row for row in rows if row['transport'] == transport]
+        sections.append('\n'.join([bold(name), *_transport_summary(checks)]))
+
+    new_lines, batches = counts
+    new_label = 'bridge line' if new_lines == 1 else 'bridge lines'
+    batch_label = 'batch' if batches == 1 else 'batches'
+    feeds = (
+        '<a href="https://t.me/tor_bridges">obfs4</a> · '
+        '<a href="https://t.me/vanilla_bridges">Vanilla</a>'
+        if html else '@tor_bridges · @vanilla_bridges'
+    )
     sections.extend((
-        f'New bridge configurations: {counts[0]} · Bridge batches posted: {counts[1]}',
-        'TCP reachability means the port accepted a connection. Tor results reflect a full bootstrap from our probe; your network may differ.',
-        'Bridge feeds · @tor_bridges and @vanilla_bridges',
+        f'📊 {bold("Feed activity")}\n{new_lines} new {new_label} collected · {batches} {batch_label} posted',
+        'We try connecting to Tor after a bridge’s port answers. These tests run from one server. '
+        'A bridge may behave differently on your network.',
+        f'📬 {bold("Get bridges")}\n{feeds}',
     ))
-    return '\n'.join(sections)
+    return '\n\n'.join(sections)
+
+
+def _transport_summary(checks):
+    results = Counter((row['method'], row['result']) for row in checks)
+    tcp_attempts = sum(results['tcp', status] for status in ('ok', 'failed', 'timeout'))
+    if not tcp_attempts:
+        return ['No port checks completed.' if checks else 'No bridges checked.']
+
+    tor_attempts = sum(results['tor', status] for status in ('ok', 'failed', 'timeout'))
+    reachable = results['tcp', 'ok']
+    connected = results['tor', 'ok']
+    port_summary = f'🔌 {reachable} of {tcp_attempts} answered the port check (TCP)'
+    if not reachable:
+        return [port_summary, 'No reachable bridges to try with Tor.']
+
+    lines = [port_summary]
+    if tor_attempts:
+        lines.insert(0, f'🔗 {connected} of {tor_attempts} connected to Tor')
+    pending = reachable - tor_attempts
+    if pending:
+        noun = 'bridge' if pending == 1 else 'bridges'
+        lines.append(f'⏳ Tor results pending for {pending} reachable {noun}')
+    durations = [row['duration_ms'] for row in checks if row['method'] == 'tor' and row['result'] == 'ok']
+    if len(durations) == 1:
+        lines.append(f'⏱ Successful Tor setup took {durations[0] / 1000:.1f} seconds')
+    elif durations:
+        lines.append(f'⏱ Typical successful Tor setup took {median(durations) / 1000:.1f} seconds')
+    return lines
 
 
 def send_report(database, config, channel, now):
     from pyrogram import Client
-    from pyrogram.enums import ChatType
+    from pyrogram.enums import ChatType, ParseMode
     from pyrogram.errors import RPCError
 
     if channel.casefold() in {'@tor_bridges', '@vanilla_bridges',
                               str(config.obfs_channel).casefold(), str(config.vanilla_channel).casefold()}:
         raise ValueError('The health report requires a separate debug channel')
     day = now.date().isoformat()
-    text = compose_report(database, now)
+    text = compose_report(database, now, html=True)
     with Client(config.bot_session_name, workdir=str(DEFAULT_DB_PATH.parent)) as app:
         chat = app.get_chat(channel)
         if chat.type != ChatType.CHANNEL or not chat.username or f'@{chat.username}'.casefold() != channel.casefold():
@@ -56,7 +85,7 @@ def send_report(database, config, channel, now):
             print(f'Health report for {day} already reserved.')
             return
         try:
-            sent = app.send_message(chat.id, text)
+            sent = app.send_message(chat.id, text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
             health_store.finish_report(database, day, sent.id)
         except RPCError as exc:
             code = getattr(exc, 'CODE', None)

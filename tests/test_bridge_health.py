@@ -79,9 +79,27 @@ class BridgeHealthTest(unittest.TestCase):
                 [('tcp', 'ok', None), ('tor', 'ok', 100), ('tcp', 'timeout', None)],
             )
         report = compose_report(self.database, datetime.now(timezone.utc))
-        self.assertIn('TCP reachable 1/2 · Tor connected 1/1 tested', report)
-        self.assertIn('Median successful Tor bootstrap: 3.0 s', report)
+        self.assertIn('1 of 1 connected to Tor', report)
+        self.assertIn('1 of 2 answered the port check (TCP)', report)
+        self.assertIn('Successful Tor setup took 3.0 seconds', report)
+        self.assertIn('Vanilla\nNo bridges checked.', report)
         self.assertNotIn('192.0.2.', report)
+        formatted = compose_report(self.database, datetime.now(timezone.utc), html=True)
+        self.assertIn('<b>Teletor Bridge Health</b>', formatted)
+        self.assertIn('<a href="https://t.me/tor_bridges">obfs4</a>', formatted)
+
+    def test_report_distinguishes_pending_tor_result_from_no_reachable_bridges(self):
+        self.database.ingest_email_batch('obfs4', [('mail:obfs4', OBFS4)])
+        self.database.ingest_email_batch('vanilla', [('mail:vanilla', '192.0.2.3:443')])
+        obfs4, token = health_store.claim_check(self.database)
+        health_store.record_check(self.database, obfs4['id'], token, 'tcp', Result('ok', 10))
+        health_store.finish_check(self.database, obfs4['id'], token)
+        vanilla, token = health_store.claim_check(self.database)
+        health_store.record_check(self.database, vanilla['id'], token, 'tcp', Result('timeout', 30))
+        report = compose_report(self.database, datetime.now(timezone.utc))
+        self.assertIn('Tor results pending for 1 reachable bridge', report)
+        self.assertIn('0 of 1 answered the port check (TCP)\nNo reachable bridges to try with Tor.', report)
+        self.assertNotIn('connected to Tor', report)
 
     def test_successful_recent_result_moves_bridge_first_in_queued_post(self):
         self.database.ingest_email_batch('obfs4', [('first', f'{SECOND}\n{OBFS4}')])
