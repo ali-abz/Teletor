@@ -20,7 +20,22 @@ Git tracks [the SQL schema](utils/bridge_schema.sql) and the application code. S
 | `publications` | The bridge-batch queue and sent history, including state, attempt count, and Telegram message ID when recorded. The channel key is `obfs4` or `vanilla`. |
 | `publication_bridges` | The bridge configurations in each post, in display order. |
 
-Timestamps are stored in UTC. The parsed bridge configuration identifies what was collected or published. Periodic connectivity checks and their results are a future extension.
+Timestamps are stored in UTC. The parsed bridge configuration identifies what was collected or published. obfs4 ingestion checks that the Base64 certificate contains a 20-byte node ID and a 32-byte public key. An upgrade holds malformed stored lines for review. Each pending batch is validated again before sending.
+
+## Bridge health reports
+
+`bridge_check_schedules` tracks due probes and optional recheck intervals. Each new bridge from email gets one check automatically. `bridge_checks` records each TCP and Tor attempt with its result, duration, and Tor bootstrap progress when available. `bridge_health_reports` records the Telegram receipt for each day's aggregate report.
+
+Run the probe worker on its own schedule. It tries a short TCP connection to the public address and port, then starts an isolated Tor client with that one bridge if TCP succeeds. A successful Tor check means the client reached 100% bootstrap from this server. Install `tor` and `lyrebird` or `obfs4proxy` on PATH, or provide their directory with `--tools-dir`. The worker defaults to the repository's private `.health-tools/` directory and covers up to three due bridges per run.
+
+```sh
+python3 bridge_health.py --seed-recent 4
+python3 bridge_health.py --check
+python3 bridge_health.py --preview
+python3 bridge_health.py --report @teletor_debug_channel
+```
+
+`--seed-recent` enrolls up to the requested number of recently published bridges per transport for daily rechecks. Run `--report` daily for the debug channel. The report shows the last 24 hours of aggregate checks and publication counts. It contains no bridge lines. Teletor puts bridges with a recent successful bootstrap first within an outgoing batch and keeps other valid lines available. The report distinguishes port reachability from Tor bootstrap, and results can vary across users' networks.
 
 ## Import a legacy archive
 

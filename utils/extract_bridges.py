@@ -1,4 +1,6 @@
 """Parse bridge lines and ingest the email spool."""
+import base64
+import binascii
 import hashlib
 import ipaddress
 import re
@@ -16,6 +18,7 @@ OBFS4_OPTIONS = re.compile(
     r'(?:[ \t]+cert=(?P<cert>[A-Za-z0-9+/]+={0,2})[ \t]+iat-mode=(?P<iat>[012])'
     r'|[ \t]+iat-mode=(?P<iat_first>[012])[ \t]+cert=(?P<cert_last>[A-Za-z0-9+/]+={0,2}))'
 )
+OBFS4_CERT_BYTES = 20 + 32  # Node ID and ntor public key.
 
 
 @dataclass(frozen=True)
@@ -57,6 +60,14 @@ def parse_bridge(line, transport):
     if not fingerprint or not options:
         return None
     cert = options['cert'] or options['cert_last']
+    try:
+        decoded = base64.b64decode(cert + '=' * (-len(cert) % 4), validate=True)
+    except binascii.Error:
+        return None
+    encoded = base64.b64encode(decoded).decode('ascii')
+    if len(decoded) != OBFS4_CERT_BYTES or cert not in (encoded, encoded.rstrip('=')):
+        return None
+    cert = encoded.rstrip('=')
     iat_mode = int(options['iat'] or options['iat_first'])
     canonical = f'obfs4 {canonical} cert={cert} iat-mode={iat_mode}'
     return Bridge(transport, str(address), port, fingerprint, cert, iat_mode, canonical)

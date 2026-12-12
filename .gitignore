@@ -12,3 +12,5 @@ venv
 *.db-*
 mail_spool/
 /delivery-retries.log
+/.health-tools/
+/bridge-health.log

@@ -10,6 +10,7 @@ from .extract_bridges import parse_bridge
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / 'bridges.sqlite3'
 SCHEMA_PATH = Path(__file__).with_name('bridge_schema.sql')
+HEALTH_SCHEMA_PATH = Path(__file__).with_name('bridge_health_schema.sql')
 
 
 def utc_now():
@@ -28,13 +29,19 @@ class BridgeDatabase:
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if version == 0:
                 db.executescript(SCHEMA_PATH.read_text(encoding='utf-8'))
+                version = db.execute('PRAGMA user_version').fetchone()[0]
             elif version == 1:
                 db.execute('BEGIN IMMEDIATE')
                 if db.execute('PRAGMA user_version').fetchone()[0] == 1:
                     db.execute("""ALTER TABLE publications ADD COLUMN retry_scope TEXT
                                   CHECK (retry_scope IN ('bot', 'channel'))""")
                     db.execute('PRAGMA user_version = 2')
-            elif version != 2:
+                db.commit()
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version == 2:
+                db.create_function('valid_bridge_line', 2, lambda line, kind: parse_bridge(line, kind) is not None)
+                db.executescript(HEALTH_SCHEMA_PATH.read_text(encoding='utf-8'))
+            elif version != 3:
                 raise ValueError(f'Unsupported bridge database schema version: {version}')
 
     @contextmanager
@@ -50,7 +57,7 @@ class BridgeDatabase:
         finally:
             db.close()
 
-    def _ingest(self, db, transport, source_key, text, seen_at, eligibility):
+    def _ingest(self, db, transport, source_key, text, seen_at, eligibility, *, check_new=False):
         if db.execute('SELECT 1 FROM ingest_batches WHERE source_key = ?', (source_key,)).fetchone():
             return None, []
 
@@ -73,18 +80,27 @@ class BridgeDatabase:
         ).lastrowid
         bridge_ids = []
         for bridge in bridges.values():
-            db.execute(
+            inserted = db.execute(
                 '''INSERT INTO bridges
                        (transport, address, port, fingerprint, cert, iat_mode, line,
                         first_seen_at, last_seen_at, eligibility)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(line) DO UPDATE SET
-                       first_seen_at = min(first_seen_at, excluded.first_seen_at),
-                       last_seen_at = max(last_seen_at, excluded.last_seen_at)''',
+                   ON CONFLICT(line) DO NOTHING''',
                 (bridge.transport, bridge.address, bridge.port, bridge.fingerprint,
                  bridge.cert, bridge.iat_mode, bridge.line, seen_at, seen_at, eligibility),
             )
-            bridge_id = db.execute('SELECT id FROM bridges WHERE line = ?', (bridge.line,)).fetchone()[0]
+            if inserted.rowcount:
+                bridge_id = inserted.lastrowid
+                if check_new:
+                    db.execute('INSERT INTO bridge_check_schedules (bridge_id, next_check_at) VALUES (?, ?)',
+                               (bridge_id, seen_at))
+            else:
+                db.execute(
+                    '''UPDATE bridges SET first_seen_at = min(first_seen_at, ?),
+                       last_seen_at = max(last_seen_at, ?) WHERE line = ?''',
+                    (seen_at, seen_at, bridge.line),
+                )
+                bridge_id = db.execute('SELECT id FROM bridges WHERE line = ?', (bridge.line,)).fetchone()[0]
             bridge_ids.append(bridge_id)
             db.execute('INSERT INTO batch_bridges VALUES (?, ?)', (batch, bridge_id))
         return batch, bridge_ids
@@ -131,7 +147,7 @@ class BridgeDatabase:
         with self.connect(write=True) as db:
             bridge_ids = {}
             for source_key, text in emails:
-                _, ids = self._ingest(db, transport, source_key, text, now, 'approved')
+                _, ids = self._ingest(db, transport, source_key, text, now, 'approved', check_new=True)
                 bridge_ids.update(dict.fromkeys(ids))
             if not self._has_matching_publication(db, transport, bridge_ids, include_queued=True):
                 self._queue(db, transport, bridge_ids, now, 'queued')
@@ -162,6 +178,7 @@ class BridgeDatabase:
         with self.connect(write=True) as db:
             now = utc_now()
             stale_at = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(timespec='seconds')
+            health_cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec='seconds')
             db.execute(
                 """UPDATE publications SET state = 'uncertain', last_error = 'Interrupted attempt'
                    WHERE channel = ? AND state = 'sending' AND attempted_at < ?""",
@@ -190,15 +207,31 @@ class BridgeDatabase:
                 if publication is None:
                     return None
 
-                # Persist the precise list being sent, even if eligibility changes later.
+                # Validate pending rows again, including anything written before the stricter parser.
+                approved = db.execute(
+                    """SELECT b.id, b.line FROM publication_bridges pb JOIN bridges b ON b.id = pb.bridge_id
+                       WHERE pb.publication_id = ? AND b.eligibility = 'approved'""",
+                    (publication['id'],),
+                ).fetchall()
+                db.executemany("UPDATE bridges SET eligibility = 'review' WHERE id = ?",
+                               ((row['id'],) for row in approved if parse_bridge(row['line'], channel) is None))
+
+                # Persist the precise eligible set being sent.
                 db.execute(
                     '''DELETE FROM publication_bridges WHERE publication_id = ?
                        AND bridge_id IN (SELECT id FROM bridges WHERE eligibility != 'approved')''',
                     (publication['id'],),
                 )
                 bridges = db.execute(
-                    '''SELECT b.id, b.line FROM publication_bridges pb JOIN bridges b ON b.id = pb.bridge_id
-                       WHERE pb.publication_id = ? ORDER BY pb.position''', (publication['id'],),
+                    """SELECT pb.bridge_id AS id, pb.position FROM publication_bridges pb
+                       WHERE pb.publication_id = ?
+                       ORDER BY coalesce((
+                           SELECT tor.result = 'ok' FROM bridge_checks tcp
+                           LEFT JOIN bridge_checks tor ON tor.run_id = tcp.run_id AND tor.method = 'tor'
+                           WHERE tcp.bridge_id = pb.bridge_id AND tcp.method = 'tcp' AND tcp.checked_at >= ?
+                           ORDER BY tcp.checked_at DESC, tcp.id DESC LIMIT 1
+                       ), 0) DESC, pb.position""",
+                    (publication['id'], health_cutoff),
                 ).fetchall()
                 if not bridges:
                     skip_reason = 'No eligible bridges'
@@ -213,12 +246,23 @@ class BridgeDatabase:
                     )
                     continue
 
+                positions = [row['position'] for row in bridges]
+                if positions != sorted(positions):
+                    offset = max(positions) + 1
+                    db.execute('UPDATE publication_bridges SET position = position + ? WHERE publication_id = ?',
+                               (offset, publication['id']))
+                    db.executemany(
+                        'UPDATE publication_bridges SET position = ? WHERE publication_id = ? AND bridge_id = ?',
+                        ((position, publication['id'], row['id']) for position, row in enumerate(bridges)),
+                    )
+
                 db.execute(
                     """UPDATE publications SET state = 'sending', attempted_at = ?,
                        attempt_count = attempt_count + 1, last_error = NULL, retry_scope = NULL WHERE id = ?""",
                     (utc_now(), publication['id']),
                 )
-                return publication['id'], publication['batch_at'], [row['line'] for row in bridges]
+                lines_by_id = {row['id']: row['line'] for row in approved}
+                return publication['id'], publication['batch_at'], [lines_by_id[row['id']] for row in bridges]
 
     def finish_publication(self, publication_id, state, *, message_id=None, error=None):
         with self.connect(write=True) as db:

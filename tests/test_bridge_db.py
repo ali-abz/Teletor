@@ -1,3 +1,4 @@
+import base64
 import sqlite3
 import tempfile
 import unittest
@@ -10,8 +11,9 @@ from utils.extract_bridges import extract_from_directory, parse_bridge
 
 
 FINGERPRINT = 'A' * 40
+CERT = base64.b64encode(bytes(range(52))).decode().rstrip('=')
 VANILLA = f'192.0.2.1:443 {FINGERPRINT}'
-OBFS4 = f'obfs4 {VANILLA} cert=example iat-mode=1'
+OBFS4 = f'obfs4 {VANILLA} cert={CERT} iat-mode=1'
 SECOND_OBFS4 = OBFS4.replace('192.0.2.1:', '192.0.2.2:')
 THIRD_OBFS4 = OBFS4.replace('192.0.2.1:', '192.0.2.3:')
 STRIPPED = OBFS4.removeprefix('obfs4 ')
@@ -34,7 +36,7 @@ class BridgeDatabaseTest(unittest.TestCase):
                 self.assertIsNone(parse_bridge(line, 'vanilla'))
         self.assertEqual(parse_bridge('Bridge [2001:0db8::1]:00443', 'vanilla').line,
                          '[2001:db8::1]:443')
-        reordered = f'obfs4 192.0.2.1:443 {FINGERPRINT.lower()} iat-mode=1 cert=example'
+        reordered = f'obfs4 192.0.2.1:443 {FINGERPRINT.lower()} iat-mode=1 cert={CERT}'
         self.assertEqual(parse_bridge(reordered, 'obfs4').line, OBFS4)
 
     def test_spool_is_archived_and_reprocessing_does_not_duplicate_a_post(self):

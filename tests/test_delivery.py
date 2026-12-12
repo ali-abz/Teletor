@@ -1,4 +1,5 @@
 import importlib.util
+import base64
 import sqlite3
 import sys
 import tempfile
@@ -8,6 +9,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from utils.bridge_db import BridgeDatabase, SCHEMA_PATH
+
+
+CERT = base64.b64encode(bytes(range(52))).decode().rstrip('=')
 
 
 class MockRPCError(Exception):
@@ -39,7 +43,7 @@ class DeliveryTest(unittest.TestCase):
     def queue(self, transport, number):
         line = f'192.0.2.{number}:443'
         if transport == 'obfs4':
-            line = f'obfs4 {line} {"A" * 40} cert=example iat-mode=1'
+            line = f'obfs4 {line} {"A" * 40} cert={CERT} iat-mode=1'
         self.database.ingest_email_batch(transport, [(f'mail:{transport}:{number}', line)])
 
     def send(self, transport='obfs4', *, retries_only=False):
@@ -122,6 +126,6 @@ class DeliveryTest(unittest.TestCase):
                           VALUES ('obfs4', 'queued', '', '')""")
         database = BridgeDatabase(old_path)
         with database.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 2)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 3)
             self.assertEqual(tuple(db.execute('SELECT state, retry_scope FROM publications').fetchone()), ('queued', None))
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
