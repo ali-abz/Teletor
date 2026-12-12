@@ -71,6 +71,12 @@ Existing deployments can keep their legacy directory settings. Any pending spool
 
 Teletor compares complete bridge sets within each channel and ignores line order. New replies are recorded even when their set matches a pending or sent post. Before sending, Teletor compares the final eligible set with sent history to catch duplicates already in the queue. Those rows get a terminal `failed` state with the reason `Duplicate bridge set` and no send attempt. A different set can still be published, including a batch that adds one bridge to a previously sent set.
 
-When a send may have reached Telegram but its result was lost, Teletor marks the publication `uncertain` and holds that channel's queue. Check Telegram for the attempted post. If it exists, record its Telegram message ID and UTC send time and set the publication to `sent`. If you confirm it was never posted, set the publication back to `queued`.
+### Delivery recovery
+
+- **Rate limit.** The batch returns to `queued` with the wait Telegram requests. Teletor defers sends from the bot during that wait. Slow mode defers only the affected channel.
+- **Batch rejection.** A definite invalid-message rejection marks the batch `failed` and the publisher tries the next due batch. Authorization or channel access errors keep the batch queued and log the cause. The publisher retries after an hour to give the operator time to restore access.
+- **Unknown delivery.** A timeout during submission or another ambiguous outcome marks the batch `uncertain`. That channel waits for reconciliation while the other channel can still publish. Check Telegram for the attempted post. If it exists, record the Telegram message ID and UTC send time and set the publication to `sent`. If you confirm it never posted, set the publication back to `queued`.
+
+Run `python3 run.py --retry-deliveries` independently of the mail job. It publishes only due jobs that already have a send attempt, so ordinary new batches stay on their normal schedule. To inspect recovery, look at `last_error`, `attempt_count`, `scheduled_at`, and `retry_scope` in `publications`.
 
 Run the offline regression tests with `python3 -m unittest discover -s tests`.

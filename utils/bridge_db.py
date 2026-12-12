@@ -28,7 +28,13 @@ class BridgeDatabase:
             version = db.execute('PRAGMA user_version').fetchone()[0]
             if version == 0:
                 db.executescript(SCHEMA_PATH.read_text(encoding='utf-8'))
-            elif version != 1:
+            elif version == 1:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('PRAGMA user_version').fetchone()[0] == 1:
+                    db.execute("""ALTER TABLE publications ADD COLUMN retry_scope TEXT
+                                  CHECK (retry_scope IN ('bot', 'channel'))""")
+                    db.execute('PRAGMA user_version = 2')
+            elif version != 2:
                 raise ValueError(f'Unsupported bridge database schema version: {version}')
 
     @contextmanager
@@ -152,8 +158,9 @@ class BridgeDatabase:
                         (source_key,),
                     )
 
-    def claim_publication(self, channel):
+    def claim_publication(self, channel, *, retries_only=False):
         with self.connect(write=True) as db:
+            now = utc_now()
             stale_at = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(timespec='seconds')
             db.execute(
                 """UPDATE publications SET state = 'uncertain', last_error = 'Interrupted attempt'
@@ -165,13 +172,20 @@ class BridgeDatabase:
                 (channel,),
             ).fetchone():
                 return None
+            if db.execute(
+                """SELECT 1 FROM publications WHERE state = 'queued' AND scheduled_at > ?
+                   AND (retry_scope = 'bot' OR (retry_scope = 'channel' AND channel = ?))""",
+                (now, channel),
+            ).fetchone():
+                return None
 
             while True:
                 publication = db.execute(
                     """SELECT id, batch_at FROM publications
                        WHERE channel = ? AND state = 'queued' AND scheduled_at <= ?
-                       ORDER BY scheduled_at, id LIMIT 1""",
-                    (channel, utc_now()),
+                         AND (NOT ? OR attempt_count > 0)
+                       ORDER BY (attempt_count > 0) DESC, scheduled_at, id LIMIT 1""",
+                    (channel, now, retries_only),
                 ).fetchone()
                 if publication is None:
                     return None
@@ -201,7 +215,7 @@ class BridgeDatabase:
 
                 db.execute(
                     """UPDATE publications SET state = 'sending', attempted_at = ?,
-                       attempt_count = attempt_count + 1, last_error = NULL WHERE id = ?""",
+                       attempt_count = attempt_count + 1, last_error = NULL, retry_scope = NULL WHERE id = ?""",
                     (utc_now(), publication['id']),
                 )
                 return publication['id'], publication['batch_at'], [row['line'] for row in bridges]
@@ -214,13 +228,13 @@ class BridgeDatabase:
                 (state, message_id, error, utc_now() if state == 'sent' else None, publication_id),
             )
 
-    def retry_publication(self, publication_id, error):
-        retry_at = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat(timespec='seconds')
+    def retry_publication(self, publication_id, error, *, delay=300, scope=None):
+        retry_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat(timespec='microseconds')
         with self.connect(write=True) as db:
             db.execute(
-                """UPDATE publications SET state = 'queued', scheduled_at = ?, last_error = ?
+                """UPDATE publications SET state = 'queued', scheduled_at = ?, last_error = ?, retry_scope = ?
                    WHERE id = ? AND state = 'sending'""",
-                (retry_at, error, publication_id),
+                (retry_at, error, scope, publication_id),
             )
 
     def published_bridges(self, channel, *, since=None, limit=-1):

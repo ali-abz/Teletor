@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS publications (
     attempt_count INTEGER NOT NULL DEFAULT 0,
     telegram_message_id INTEGER,
     last_error TEXT,
+    retry_scope TEXT CHECK (retry_scope IN ('bot', 'channel')),
     legacy_batch_id INTEGER UNIQUE REFERENCES ingest_batches(id)
 );
 CREATE INDEX IF NOT EXISTS publications_queue ON publications(channel, state, scheduled_at);
@@ -56,5 +57,5 @@ CREATE TABLE IF NOT EXISTS publication_bridges (
     UNIQUE (publication_id, position)
 );
 
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 COMMIT;

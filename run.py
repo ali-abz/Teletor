@@ -1,3 +1,4 @@
+import argparse
 import imaplib
 import logging
 
@@ -49,16 +50,28 @@ def receive_all(database):
     return success
 
 
-def broadcast_all(database):
+def broadcast_all(database, *, retries_only=False):
     try:
-        broadcast.send_to_telegram(database, 'obfs4', config.obfs_channel)
+        broadcast.send_to_telegram(database, 'obfs4', config.obfs_channel, retries_only=retries_only)
     finally:
-        broadcast.send_to_telegram(database, 'vanilla', config.vanilla_channel)
+        broadcast.send_to_telegram(database, 'vanilla', config.vanilla_channel, retries_only=retries_only)
 
 
-if __name__ == "__main__":
+def main():
+    parser = argparse.ArgumentParser(description='Request and publish Tor bridge batches.')
+    parser.add_argument('--retry-deliveries', action='store_true',
+                        help='Publish only due retries for batches that have had a send attempt.')
+    args = parser.parse_args()
     database = BridgeDatabase(getattr(config, 'bridge_db_path', DEFAULT_DB_PATH))
+    if args.retry_deliveries:
+        broadcast_all(database, retries_only=True)
+        return 0
+
     sent_requests = send_all()
     received_replies = receive_all(database)
     broadcast_all(database)
-    raise SystemExit(0 if sent_requests and received_replies else 1)
+    return 0 if sent_requests and received_replies else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

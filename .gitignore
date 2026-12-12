@@ -11,3 +11,4 @@ venv
 *.db
 *.db-*
 mail_spool/
+/delivery-retries.log
