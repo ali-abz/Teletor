@@ -8,7 +8,7 @@ Teletor requests Tor bridges by email, extracts bridge lines from replies, and p
 - `utils/account.py` binds account settings to the SMTP and IMAP operations in `utils/email_exchange.py`.
 - `utils/extract_bridges.py` validates incoming lines and archives processed email after SQLite commits. `utils/bridge_db.py` owns the inventory, intake history, and Telegram queue. `utils/broadcast.py` sends the next queued batch.
 - `just_get_bridges.py` sends email requests. `create_bot_session.py` initializes a Telegram session. `broadcast_iat_bridges.py` builds and publishes a roundup from SQLite publication history. `replace_bridges.py` reads that history and overwrites `/etc/tor/torrc`.
-- `bridge_health.py` runs background TCP and Tor bootstrap checks and publishes aggregate daily reports to the configured debug destination.
+- `bridge_health.py` runs background TCP and Tor bootstrap checks. Use its debug report mode when testing the public report format.
 
 ## Local checks
 

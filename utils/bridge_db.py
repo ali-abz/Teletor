@@ -41,7 +41,25 @@ class BridgeDatabase:
             if version == 2:
                 db.create_function('valid_bridge_line', 2, lambda line, kind: parse_bridge(line, kind) is not None)
                 db.executescript(HEALTH_SCHEMA_PATH.read_text(encoding='utf-8'))
-            elif version != 3:
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version == 3:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('PRAGMA user_version').fetchone()[0] == 3:
+                    db.execute("""CREATE TABLE bridge_health_reports_v4 (
+                                      report_date TEXT NOT NULL,
+                                      channel TEXT NOT NULL,
+                                      attempted_at TEXT NOT NULL,
+                                      state TEXT NOT NULL CHECK (state IN ('sending', 'sent', 'uncertain')),
+                                      telegram_message_id INTEGER,
+                                      PRIMARY KEY (report_date, channel)
+                                  )""")
+                    db.execute("""INSERT INTO bridge_health_reports_v4
+                                  SELECT report_date, lower(channel), attempted_at, state, telegram_message_id
+                                  FROM bridge_health_reports""")
+                    db.execute('DROP TABLE bridge_health_reports')
+                    db.execute('ALTER TABLE bridge_health_reports_v4 RENAME TO bridge_health_reports')
+                    db.execute('PRAGMA user_version = 4')
+            elif version != 4:
                 raise ValueError(f'Unsupported bridge database schema version: {version}')
 
     @contextmanager
