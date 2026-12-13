@@ -152,15 +152,21 @@ def delivery_incidents(bridge_path, weekly_path, now):
     cutoff = now - timedelta(minutes=STUCK_MINUTES)
     stale = cutoff.isoformat(timespec='seconds')
     with closing(sqlite3.connect(bridge_path.resolve().as_uri()+'?mode=ro', uri=True, timeout=15)) as db:
-        for channel, count in db.execute("""
+        waiting_too_long = ''
+        args = (stale, stale, stale)
+        if db.execute('PRAGMA user_version').fetchone()[0] >= 6:
+            waiting_too_long = "OR (state='queued' AND attempt_count=0 AND health_wait_until<=?)"
+            args += (stale,)
+        for channel, count in db.execute(f"""
             SELECT channel,count(*) FROM publications
             WHERE state='uncertain' OR (state='sending' AND coalesce(attempted_at,scheduled_at)<=?)
                OR (state='queued' AND (
                    (attempt_count>0 AND scheduled_at<=?)
                    OR (attempt_count>=3 AND last_error IS NOT NULL AND batch_at<=?)
                ))
+               {waiting_too_long}
             GROUP BY channel
-        """, (stale, stale, stale)):
+        """, args):
             yield f'bridges:{channel}', f'Stuck Telegram send · {channel}', f'{count} bridge batch(es) need attention.'
         for channel, count in db.execute("""
             SELECT r.channel,count(*) FROM bridge_health_reports r

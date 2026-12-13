@@ -85,8 +85,11 @@ def claim_check(database):
                FROM bridge_check_schedules s JOIN bridges b ON b.id=s.bridge_id
                WHERE b.eligibility='approved' AND s.next_check_at<=?
                  AND (s.lease_until IS NULL OR s.lease_until<=?)
-               ORDER BY s.next_check_at, s.bridge_id LIMIT 1""",
-            (timestamp, timestamp),
+               ORDER BY EXISTS (
+                   SELECT 1 FROM publication_bridges pb JOIN publications p ON p.id=pb.publication_id
+                   WHERE pb.bridge_id=b.id AND p.state='queued' AND p.attempt_count=0 AND p.health_wait_until>?
+               ) DESC, s.next_check_at, s.bridge_id LIMIT 1""",
+            (timestamp, timestamp, timestamp),
         ).fetchone()
         if bridge is None:
             return None

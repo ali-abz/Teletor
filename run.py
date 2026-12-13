@@ -67,7 +67,7 @@ def broadcast_all(database, *, retries_only=False):
 def main():
     parser = argparse.ArgumentParser(description='Request and publish Tor bridge batches.')
     parser.add_argument('--retry-deliveries', action='store_true',
-                        help='Publish only due retries for batches that have had a send attempt.')
+                        help='Publish due Telegram retries and finish batches already waiting on health checks.')
     args = parser.parse_args()
     database = BridgeDatabase(getattr(config, 'bridge_db_path', DEFAULT_DB_PATH))
     if args.retry_deliveries:

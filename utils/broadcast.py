@@ -1,5 +1,6 @@
 """Publish bridge batches from the SQLite outbox."""
 import logging
+from itertools import groupby
 
 from pyrogram import Client
 from pyrogram.errors import RPCError
@@ -51,12 +52,26 @@ def _record_rejection(database, publication_id, error):
     return 'deferred'
 
 
+HEALTH_LABELS = {
+    'verified': 'Verified · connected to Tor from our server',
+    'pending': 'Pending · waiting for a fresh Tor result',
+    'failed': 'Failed · did not pass the latest check',
+}
+
+
+def format_bridge_post(batch_at, lines):
+    sections = [f'{batch_at[:10]}:']
+    for health, entries in groupby(lines, key=lambda entry: entry[0]):
+        lines_in_section = '\n'.join(line for _, line in entries)
+        sections.append(f'**{HEALTH_LABELS[health]}**\n```Bridges\n{lines_in_section}```')
+    return '\n\n'.join([*sections, FOOTER])
+
+
 def send_to_telegram(database, channel, channel_id, *, retries_only=False):
-    """Send one eligible batch, advancing past definite batch failures."""
-    while publication := database.claim_publication(channel, retries_only=retries_only):
+    """Send one ready batch, advancing past definite batch failures."""
+    while publication := database.claim_publication(channel, retries_only=retries_only, with_health=True):
         publication_id, batch_at, lines = publication
-        bridges = '\n\n'.join(lines)
-        message = f'{batch_at[:10]}:\n\n```Bridges\n{bridges}```\n\n{FOOTER}'
+        message = format_bridge_post(batch_at, lines)
         attempting = False
         recorded = False
         try:

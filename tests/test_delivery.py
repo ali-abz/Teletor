@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from utils.bridge_db import BridgeDatabase, SCHEMA_PATH
+from utils.bridge_db import BridgeDatabase, SCHEMA_PATH, utc_now
 
 
 CERT = base64.b64encode(bytes(range(52))).decode().rstrip('=')
@@ -44,7 +44,17 @@ class DeliveryTest(unittest.TestCase):
         line = f'192.0.2.{number}:443'
         if transport == 'obfs4':
             line = f'obfs4 {line} {"A" * 40} cert={CERT} iat-mode=1'
-        self.database.ingest_email_batch(transport, [(f'mail:{transport}:{number}', line)])
+        key = f'mail:{transport}:{number}'
+        self.database.ingest_email_batch(transport, [(key, line)])
+        now = utc_now()
+        with self.database.connect(write=True) as db:
+            bridge_id, = db.execute('SELECT id FROM bridges WHERE line=?', (line,)).fetchone()
+            db.executemany(
+                """INSERT INTO bridge_checks
+                   (run_id, bridge_id, method, result, checked_at, duration_ms, bootstrap_percent)
+                   VALUES (?, ?, ?, 'ok', ?, 100, ?)""",
+                ((key, bridge_id, method, now, percent) for method, percent in [('tcp', None), ('tor', 100)]),
+            )
 
     def send(self, transport='obfs4', *, retries_only=False):
         self.broadcast.send_to_telegram(self.database, transport, 'debug', retries_only=retries_only)
@@ -126,6 +136,6 @@ class DeliveryTest(unittest.TestCase):
                           VALUES ('obfs4', 'queued', '', '')""")
         database = BridgeDatabase(old_path)
         with database.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 6)
             self.assertEqual(tuple(db.execute('SELECT state, retry_scope FROM publications').fetchone()), ('queued', None))
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])

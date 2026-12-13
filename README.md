@@ -94,9 +94,15 @@ Teletor compares complete bridge sets within each channel and ignores line order
 - **Batch rejection.** A definite invalid-message rejection marks the batch `failed` and the publisher tries the next due batch. Authorization or channel access errors keep the batch queued and log the cause. The publisher retries after an hour to give the operator time to restore access.
 - **Unknown delivery.** A timeout during submission or another ambiguous outcome marks the batch `uncertain`. That channel waits for reconciliation while the other channel can still publish. Check Telegram for the attempted post. If it exists, record the Telegram message ID and UTC send time and set the publication to `sent`. If you confirm it never posted, set the publication back to `queued`.
 
-Run `python3 run.py --retry-deliveries` independently of the mail job. It publishes only due jobs that already have a send attempt, so ordinary new batches stay on their normal schedule. To inspect recovery, look at `last_error`, `attempt_count`, `scheduled_at`, and `retry_scope` in `publications`.
+Run `python3 run.py --retry-deliveries` independently of the mail job. It handles due Telegram retries and continues batches whose health window has already started. Untouched batches stay on their regular schedule. To inspect recovery, look at `last_error`, `attempt_count`, `scheduled_at`, and `retry_scope` in `publications`.
 
 Run the offline regression tests with `python3 -m unittest discover -s tests`.
+
+## Prepublication bridge checks
+
+When a selected batch contains a bridge new to that channel without a fresh, completed check, the publisher gives the checks up to 20 minutes. The probe worker prioritizes those batches. The delivery retry job checks for completion every five minutes and publishes early when all the new bridges have results, or on its next run after the deadline if any are still pending.
+
+A bridge is verified when its latest completed check within the past 24 hours reached 100% Tor bootstrap from the Teletor server. Posts put verified bridges first, then pending bridges, then bridges that failed their latest check. The sections describe the available results without discarding valid bridge lines or changing set-based duplicate detection.
 
 ## Pinned setup guides
 

@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 
 from bridge_health import compose_report, send_public_reports
 from utils import health_store
-from utils.bridge_db import BridgeDatabase, HEALTH_SCHEMA_PATH, SCHEMA_PATH
+from utils.bridge_db import BridgeDatabase, HEALTH_SCHEMA_PATH, HEALTH_WAIT_MINUTES, SCHEMA_PATH
 from utils.bridge_health import Result, run_due_checks, tcp_check
 from utils.extract_bridges import parse_bridge
 
@@ -37,9 +37,10 @@ class BridgeHealthTest(unittest.TestCase):
             if tor:
                 checks.append(('tor', tor))
             db.executemany(
-                """INSERT INTO bridge_checks (run_id, bridge_id, method, result, checked_at, duration_ms)
-                   VALUES (?, ?, ?, ?, ?, 100)""",
-                ((run, bridge_id, method, result, when.isoformat(timespec='seconds'))
+                """INSERT INTO bridge_checks (run_id, bridge_id, method, result, checked_at, duration_ms, bootstrap_percent)
+                   VALUES (?, ?, ?, ?, ?, 100, ?)""",
+                ((run, bridge_id, method, result, when.isoformat(timespec='seconds'),
+                  100 if method == 'tor' and result == 'ok' else None)
                  for method, result in checks),
             )
 
@@ -66,7 +67,7 @@ class BridgeHealthTest(unittest.TestCase):
             )
         database = BridgeDatabase(database_path)
         with database.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 6)
             self.assertEqual(db.execute('SELECT eligibility FROM bridges').fetchone()[0], 'review')
 
     def test_bad_rows_added_after_migration_are_filtered_before_sending(self):
@@ -197,6 +198,44 @@ class BridgeHealthTest(unittest.TestCase):
         self.save_result(THIRD, 'single', now, 'timeout')
         _, _, lines = self.database.claim_publication('obfs4')
         self.assertEqual(lines, [OBFS4, THIRD, FOURTH, SECOND])
+
+    def test_health_window_sends_as_soon_as_prepublication_checks_finish(self):
+        self.database.ingest_email_batch('obfs4', [('new', f'{SECOND}\n{OBFS4}')])
+        t0 = datetime.now(timezone.utc) + timedelta(seconds=1)
+        self.assertIsNone(self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=t0))
+        self.assertIsNone(self.database.claim_publication('obfs4', with_health=True, now=t0))
+        t1 = t0 + timedelta(minutes=3)
+        self.save_result(OBFS4, 'first-finished', t1, 'ok', 'ok')
+        self.assertIsNone(self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=t1))
+        self.save_result(SECOND, 'second-finished', t1, 'ok', 'ok')
+        post, _, entries = self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=t1)
+        self.assertEqual(entries, [('verified', SECOND), ('verified', OBFS4)])
+        with self.database.connect() as db:
+            row = db.execute('SELECT health_wait_until, attempted_at FROM publications WHERE id=?', (post,)).fetchone()
+        self.assertGreater(row['health_wait_until'], row['attempted_at'])
+
+    def test_health_deadline_sends_one_batch_with_verified_pending_and_failed_groups(self):
+        self.database.ingest_email_batch('obfs4', [('new', f'{THIRD}\n{SECOND}\n{OBFS4}')])
+        self.database.ingest_email_batch('obfs4', [('another-batch', FOURTH)])
+        t0 = datetime.now(timezone.utc) + timedelta(seconds=1)
+        self.assertIsNone(self.database.claim_publication('obfs4', with_health=True, now=t0))
+        self.save_result(OBFS4, 'passes', t0, 'ok', 'ok')
+        self.save_result(THIRD, 'fails', t0, 'timeout')
+        deadline = t0 + timedelta(minutes=HEALTH_WAIT_MINUTES)
+        self.assertIsNone(self.database.claim_publication(
+            'obfs4', retries_only=True, with_health=True, now=deadline - timedelta(seconds=1),
+        ))
+        post, _, entries = self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=deadline)
+        self.assertEqual(entries, [('verified', OBFS4), ('pending', SECOND), ('failed', THIRD)])
+        self.database.finish_publication(post, 'sent', message_id=42)
+        self.assertIsNone(self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=deadline))
+
+    def test_worker_prioritizes_bridges_awaiting_first_publication(self):
+        self.database.ingest_email_batch('vanilla', [('background', '192.0.2.1:443')])
+        self.database.ingest_email_batch('obfs4', [('new', OBFS4)])
+        self.assertIsNone(self.database.claim_publication('obfs4', with_health=True))
+        first, _ = health_store.claim_check(self.database)
+        self.assertEqual(first['line'], OBFS4)
 
     def test_existing_report_migrates_to_per_language_receipts(self):
         database_path = self.directory / 'reports-v3.sqlite3'

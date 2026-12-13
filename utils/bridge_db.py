@@ -11,6 +11,7 @@ from .extract_bridges import parse_bridge
 DEFAULT_DB_PATH = Path(__file__).resolve().parents[1] / 'bridges.sqlite3'
 SCHEMA_PATH = Path(__file__).with_name('bridge_schema.sql')
 HEALTH_SCHEMA_PATH = Path(__file__).with_name('bridge_health_schema.sql')
+HEALTH_WAIT_MINUTES = 20
 
 
 def utc_now():
@@ -82,7 +83,17 @@ class BridgeDatabase:
                     db.execute('DROP TABLE bridge_health_reports')
                     db.execute('ALTER TABLE bridge_health_reports_v5 RENAME TO bridge_health_reports')
                     db.execute('PRAGMA user_version = 5')
-            elif version != 5:
+                db.commit()
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version == 5:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('PRAGMA user_version').fetchone()[0] == 5:
+                    db.execute('ALTER TABLE publications ADD COLUMN health_wait_until TEXT')
+                    db.execute('CREATE INDEX publication_bridge_history ON publication_bridges(bridge_id, publication_id)')
+                    db.execute('PRAGMA user_version = 6')
+                db.commit()
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version != 6:
                 raise ValueError(f'Unsupported bridge database schema version: {version}')
 
     @contextmanager
@@ -216,11 +227,64 @@ class BridgeDatabase:
                         (source_key,),
                     )
 
-    def claim_publication(self, channel, *, retries_only=False):
+    def _publication_health(self, db, publication_id, channel, cutoff, now, grouped):
+        return db.execute(
+            """WITH recent AS (
+                   SELECT tcp.bridge_id, (tor.result IS 'ok' AND tor.bootstrap_percent IS 100) AS connected,
+                          row_number() OVER (
+                              PARTITION BY tcp.bridge_id ORDER BY tcp.checked_at DESC, tcp.id DESC
+                          ) AS rank
+                   FROM bridge_checks tcp
+                   JOIN publication_bridges chosen ON chosen.bridge_id=tcp.bridge_id
+                   LEFT JOIN bridge_checks tor ON tor.run_id=tcp.run_id AND tor.method='tor' AND tor.checked_at<=?
+                   WHERE chosen.publication_id=? AND tcp.method='tcp' AND tcp.checked_at BETWEEN ? AND ?
+                     AND (tcp.result IN ('failed','timeout') OR tor.result IN ('failed','timeout')
+                          OR (tor.result='ok' AND tor.bootstrap_percent=100))
+               )
+               SELECT pb.bridge_id AS id, pb.position,
+                      CASE newest.connected WHEN 1 THEN 'verified' WHEN 0 THEN 'failed' ELSE 'pending' END AS health,
+                      NOT EXISTS (
+                          SELECT 1 FROM publication_bridges history
+                          JOIN publications sent ON sent.id=history.publication_id
+                          WHERE history.bridge_id=pb.bridge_id AND sent.channel=? AND sent.state='sent'
+                      ) AS new_to_channel
+               FROM publication_bridges pb
+               LEFT JOIN recent newest ON newest.bridge_id=pb.bridge_id AND newest.rank=1
+               LEFT JOIN recent previous ON previous.bridge_id=pb.bridge_id AND previous.rank=2
+               WHERE pb.publication_id=?
+               ORDER BY CASE WHEN newest.connected=1 THEN 1
+                             WHEN newest.connected=0 AND previous.connected=0 THEN -2
+                             WHEN newest.connected=0 AND ? THEN -1
+                             ELSE 0 END DESC, pb.position""",
+            (now, publication_id, cutoff, now, channel, publication_id, grouped),
+        ).fetchall()
+
+    @staticmethod
+    def _wait_for_health(db, publication, bridges, moment, now):
+        if publication['attempt_count']:
+            return False
+        pending = [row['id'] for row in bridges if row['health'] == 'pending' and row['new_to_channel']]
+        if not pending:
+            return False
+        deadline = publication['health_wait_until']
+        if deadline is None:
+            deadline = (moment + timedelta(minutes=HEALTH_WAIT_MINUTES)).isoformat(timespec='seconds')
+            db.execute('UPDATE publications SET health_wait_until=? WHERE id=?', (deadline, publication['id']))
+            db.executemany(
+                """INSERT INTO bridge_check_schedules (bridge_id, next_check_at) VALUES (?, ?)
+                   ON CONFLICT(bridge_id) DO UPDATE SET next_check_at=excluded.next_check_at
+                   WHERE bridge_check_schedules.lease_token IS NULL
+                     AND bridge_check_schedules.next_check_at>excluded.next_check_at""",
+                ((bridge_id, now) for bridge_id in pending),
+            )
+        return deadline > now
+
+    def claim_publication(self, channel, *, retries_only=False, with_health=False, now=None):
+        moment = now or datetime.now(timezone.utc)
+        now = moment.isoformat(timespec='seconds')
+        stale_at = (moment - timedelta(minutes=15)).isoformat(timespec='seconds')
+        health_cutoff = (moment - timedelta(days=1)).isoformat(timespec='seconds')
         with self.connect(write=True) as db:
-            now = utc_now()
-            stale_at = (datetime.now(timezone.utc) - timedelta(minutes=15)).isoformat(timespec='seconds')
-            health_cutoff = (datetime.now(timezone.utc) - timedelta(days=1)).isoformat(timespec='seconds')
             db.execute(
                 """UPDATE publications SET state = 'uncertain', last_error = 'Interrupted attempt'
                    WHERE channel = ? AND state = 'sending' AND attempted_at < ?""",
@@ -240,9 +304,9 @@ class BridgeDatabase:
 
             while True:
                 publication = db.execute(
-                    """SELECT id, batch_at FROM publications
+                    """SELECT id, batch_at, attempt_count, health_wait_until FROM publications
                        WHERE channel = ? AND state = 'queued' AND scheduled_at <= ?
-                         AND (NOT ? OR attempt_count > 0)
+                         AND (NOT ? OR attempt_count > 0 OR health_wait_until IS NOT NULL)
                        ORDER BY (attempt_count > 0) DESC, scheduled_at, id LIMIT 1""",
                     (channel, now, retries_only),
                 ).fetchone()
@@ -264,27 +328,7 @@ class BridgeDatabase:
                        AND bridge_id IN (SELECT id FROM bridges WHERE eligibility != 'approved')''',
                     (publication['id'],),
                 )
-                bridges = db.execute(
-                    """WITH recent AS (
-                           SELECT tcp.bridge_id, tor.result IS 'ok' AS connected,
-                                  row_number() OVER (
-                                      PARTITION BY tcp.bridge_id ORDER BY tcp.checked_at DESC, tcp.id DESC
-                                  ) AS rank
-                           FROM bridge_checks tcp
-                           JOIN publication_bridges chosen ON chosen.bridge_id=tcp.bridge_id
-                           LEFT JOIN bridge_checks tor ON tor.run_id=tcp.run_id AND tor.method='tor'
-                           WHERE chosen.publication_id=? AND tcp.method='tcp' AND tcp.checked_at>=?
-                             AND (tcp.result IN ('failed','timeout') OR tor.result IN ('ok','failed','timeout'))
-                       )
-                       SELECT pb.bridge_id AS id, pb.position FROM publication_bridges pb
-                       LEFT JOIN recent newest ON newest.bridge_id=pb.bridge_id AND newest.rank=1
-                       LEFT JOIN recent previous ON previous.bridge_id=pb.bridge_id AND previous.rank=2
-                       WHERE pb.publication_id = ?
-                       ORDER BY CASE WHEN newest.connected=1 THEN 1
-                                     WHEN newest.connected=0 AND previous.connected=0 THEN -1
-                                     ELSE 0 END DESC, pb.position""",
-                    (publication['id'], health_cutoff, publication['id']),
-                ).fetchall()
+                bridges = self._publication_health(db, publication['id'], channel, health_cutoff, now, with_health)
                 if not bridges:
                     skip_reason = 'No eligible bridges'
                 elif self._has_matching_publication(db, channel, (row['id'] for row in bridges)):
@@ -297,6 +341,8 @@ class BridgeDatabase:
                         (skip_reason, publication['id']),
                     )
                     continue
+                if with_health and self._wait_for_health(db, publication, bridges, moment, now):
+                    return None
 
                 positions = [row['position'] for row in bridges]
                 if positions != sorted(positions):
@@ -311,10 +357,14 @@ class BridgeDatabase:
                 db.execute(
                     """UPDATE publications SET state = 'sending', attempted_at = ?,
                        attempt_count = attempt_count + 1, last_error = NULL, retry_scope = NULL WHERE id = ?""",
-                    (utc_now(), publication['id']),
+                    (now, publication['id']),
                 )
                 lines_by_id = {row['id']: row['line'] for row in approved}
-                return publication['id'], publication['batch_at'], [lines_by_id[row['id']] for row in bridges]
+                if with_health:
+                    lines = [(row['health'], lines_by_id[row['id']]) for row in bridges]
+                else:
+                    lines = [lines_by_id[row['id']] for row in bridges]
+                return publication['id'], publication['batch_at'], lines
 
     def finish_publication(self, publication_id, state, *, message_id=None, error=None):
         with self.connect(write=True) as db:
