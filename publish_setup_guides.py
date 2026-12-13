@@ -174,7 +174,15 @@ def publish(app, chat, db, key, contents, *, after=None, debug=False,
     if not debug and not edition['finished']:
         pinned = app.get_chat(chat.id).pinned_message
         if not pinned or pinned.id != ids['menu']:
-            app.pin_chat_message(chat.id, ids['menu'], disable_notification=True)
+            try:
+                app.pin_chat_message(chat.id, ids['menu'], disable_notification=True)
+            except RPCError as exc:
+                if getattr(exc, 'ID', None) in ('CHAT_ADMIN_REQUIRED', 'CHAT_WRITE_FORBIDDEN'):
+                    raise RuntimeError(
+                        f'{base}/{ids["menu"]} is published. Enable Edit Messages for the bot '
+                        'and rerun this edition to finish pinning'
+                    ) from exc
+                raise
         pinned = app.get_chat(chat.id).pinned_message
         if not pinned or pinned.id != ids['menu']:
             raise RuntimeError('Could not verify the START HERE pin')
@@ -212,8 +220,8 @@ def main():
                 raise RuntimeError('The destination does not match the configured public channel')
             member = app.get_chat_member(chat.id, 'me')
             rights = member.privileges
-            if not rights or not rights.can_post_messages or not rights.can_edit_messages:
-                raise RuntimeError('The bot needs permission to post and pin messages in this channel')
+            if not rights or not rights.can_post_messages:
+                raise RuntimeError('The bot needs permission to post in this channel')
         print(publish(app, chat, db, key, content_for(args.transport, args.debug),
                       after=args.after, debug=args.debug, recover_id=args.recover_id,
                       confirm_not_posted=args.confirm_not_posted))

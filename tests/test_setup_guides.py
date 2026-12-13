@@ -15,6 +15,7 @@ class Telegram:
         self.messages = {1: self.message(1, Content('Earlier post'))}
         self.interrupt = True
         self.pin_calls = 0
+        self.allow_pin = True
 
     @staticmethod
     def message(id, content):
@@ -45,6 +46,8 @@ class Telegram:
 
     def pin_chat_message(self, chat, id, **kwargs):
         self.pin_calls += 1
+        if not self.allow_pin:
+            raise PermissionError("missing pin permission")
         self.chat.pinned_message = self.messages[id]
 
 
@@ -83,4 +86,16 @@ class RecoveredSetupGuidesTest(unittest.TestCase):
             self.publish()
         self.assertEqual(len(self.app.messages), 3)
         self.publish(confirm_not_posted=True)
+        self.assertEqual(len(self.app.messages), 7)
+
+
+    def test_resumes_at_pin_once_permission_is_granted(self):
+        self.app.interrupt = False
+        self.app.allow_pin = False
+        with self.assertRaises(PermissionError):
+            self.publish(after=1)
+        self.assertEqual(len(self.app.messages), 7)
+        self.app.allow_pin = True
+        self.publish()
+        self.assertEqual(self.app.chat.pinned_message.id, 2)
         self.assertEqual(len(self.app.messages), 7)
