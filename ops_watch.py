@@ -70,7 +70,8 @@ def main():
     job.add_argument('job', choices=ops_alerts.JOBS)
     job.add_argument('command', nargs=argparse.REMAINDER)
     sub.add_parser('check', help='Check for incidents and deliver notifications.')
-    sub.add_parser('init', help='Start monitoring from the current time without sending alerts.')
+    init = sub.add_parser('init', help='Start monitoring from the current time without sending alerts.')
+    init.add_argument('--job', action='append', choices=ops_alerts.JOBS, default=[])
     args = parser.parse_args()
     if args.operation == 'run':
         command = args.command[1:] if args.command[:1] == ['--'] else args.command
@@ -78,8 +79,10 @@ def main():
             parser.error('run requires a command after the job name')
         return run_job(args.job, command)
     if args.operation == 'init':
-        with ops_alerts.open_state():
-            pass
+        now = ops_alerts.utc_now()
+        with ops_alerts.open_state(now=now) as db, db:
+            db.executemany('INSERT OR IGNORE INTO settings VALUES (?,?)',
+                           ((f'enabled:{job}', ops_alerts.timestamp(now)) for job in args.job))
     else:
         check()
 

@@ -16,3 +16,4 @@ mail_spool/
 /bridge-health.log
 
 /ops-alerts.log
+/channel-growth.log

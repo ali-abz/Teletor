@@ -124,3 +124,11 @@ Teletor records starts and exits for the scheduled intake, bridge requests, deli
 The watchdog posts to the debug channel when an issue opens and again when it clears. A successful vanilla mailbox read with no valid lines counts toward the three-run threshold. Mailbox errors do not count, and a valid reply clears the streak even if its bridge set was already published. Delivery alerts cover unconfirmed sends, sending states older than 15 minutes, and overdue or repeatedly failing retries. Unattempted batches waiting for a regular publishing run do not trigger alerts.
 
 The ignored `ops_alerts.sqlite3` stores job runs, vanilla intake outcomes, incidents and alert receipts. An ambiguous Telegram response is recorded as uncertain to avoid automatically posting the same alert twice. The watchdog uses the same server and Telegram bot as Teletor, so it cannot send alerts during a host outage or while Telegram is unreachable.
+
+## Channel growth metrics
+
+`channel_growth.py collect` reads the two public channels without posting. It records one subscriber count per channel per UTC day. It finds published bridge drops, daily health reports, weekly roundups, donations and setup guides using their saved Telegram receipts. It snapshots post views, forwards and available reactions at 48–49 hours. The nine-day catch-up window also saves older readings as late. Weekly comparisons exclude late and unavailable readings.
+
+The Git-ignored `channel_stats.sqlite3` stores these aggregate counts and the weekly summary delivery receipt. The collector uses a temporary SQLite backup of the existing bot session and does not store post text or individual member identities. Telegram’s admin-only sources of joins and mutes remain available through the manual channel statistics.
+
+The production collector runs every 15 minutes. On Mondays at 13:15 UTC, `channel_growth.py report` sends the previous week’s private summary to the debug channel. Subscriber changes compare the two Monday samples. Posts are grouped by the week their 48-hour measurement was due. `channel_growth.py preview` prints the summary without sending it.

@@ -19,6 +19,7 @@ class Job:
     name: str
     cron: str
     grace: int
+    enable_separately: bool = False
 
     def latest_due(self, now):
         minute_field, hour_field, day, month, weekday_field = self.cron.split()
@@ -61,6 +62,8 @@ JOBS = {
     'debug-report': Job('Debug health report', '25 12 * * *', 8),
     'public-report': Job('Public health reports', '45 12 * * *', 8),
     'weekly': Job('Weekly obfs4 roundup', '35 12 * * 1', 10),
+    'growth-collect': Job('Channel growth metrics collection', '14,29,44,59 * * * *', 8, True),
+    'growth-summary': Job('Weekly debug growth summary', '15 13 * * 1', 10, True),
 }
 
 
@@ -118,10 +121,14 @@ def record_vanilla(valid_count, path=STATE, now=None):
 
 def job_incidents(db, now, jobs=JOBS):
     enabled, = db.execute("SELECT value FROM settings WHERE key='enabled'").fetchone()
+    job_starts = dict(db.execute("SELECT key,value FROM settings WHERE key LIKE 'enabled:%'"))
     for slug, job in jobs.items():
+        started = job_starts.get(f'enabled:{slug}', None if job.enable_separately else enabled)
+        if started is None:
+            continue
         slot = job.latest_due(now)
         start = timestamp(slot)
-        if start < enabled:
+        if start < started:
             continue
         completed, observed = db.execute("""
             SELECT count(CASE WHEN exit_code=0 THEN 1 END), count(*)
