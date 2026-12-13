@@ -116,3 +116,11 @@ If a send lost its Telegram reply, the publisher looks for the matching post bef
 The production cron runs `broadcast_iat_bridges.py` on Mondays at 12:35 UTC. It leads with the latest posted batch’s Tor results and links to the batch and pinned setup guide in five languages. The IAT and port sections show up to three lines per group from the last seven days, with recently successful checks first. A separate donation post follows. The job skips publication when there is no obfs4 batch from the last seven days.
 
 Use `python3 broadcast_iat_bridges.py --debug --db PATH_TO_COPY` to test against a copy on the debug channel. Delivery receipts live in the ignored `weekly_roundup.sqlite3` file. A rerun for the same channel and week skips messages with saved receipts. When Telegram’s response is ambiguous, inspect the channel before reconciling the pending receipt.
+
+## Debug watchdog
+
+Teletor records starts and exits for the scheduled intake, bridge requests, delivery retries, probes, daily reports and weekly roundup. Wrap those cron commands with `ops_watch.py run JOB -- /bin/sh -c 'ORIGINAL_COMMAND'` and run `ops_watch.py check` once per minute. The expected UTC slots and grace periods are in `utils/ops_alerts.py`. Update them alongside any future crontab changes. Initialize the watchdog with `ops_watch.py init` before enabling it.
+
+The watchdog posts to the debug channel when an issue opens and again when it clears. A successful vanilla mailbox read with no valid lines counts toward the three-run threshold. Mailbox errors do not count, and a valid reply clears the streak even if its bridge set was already published. Delivery alerts cover unconfirmed sends, sending states older than 15 minutes, and overdue or repeatedly failing retries. Unattempted batches waiting for a regular publishing run do not trigger alerts.
+
+The ignored `ops_alerts.sqlite3` stores job runs, vanilla intake outcomes, incidents and alert receipts. An ambiguous Telegram response is recorded as uncertain to avoid automatically posting the same alert twice. The watchdog uses the same server and Telegram bot as Teletor, so it cannot send alerts during a host outage or while Telegram is unreachable.

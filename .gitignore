@@ -14,3 +14,5 @@ mail_spool/
 /delivery-retries.log
 /.health-tools/
 /bridge-health.log
+
+/ops-alerts.log

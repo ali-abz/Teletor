@@ -192,6 +192,7 @@ class BridgeDatabase:
                 bridge_ids.update(dict.fromkeys(ids))
             if not self._has_matching_publication(db, transport, bridge_ids, include_queued=True):
                 self._queue(db, transport, bridge_ids, now, 'queued')
+            return len(bridge_ids)
 
     def seen_mail_keys(self, transport):
         with self.connect() as db:

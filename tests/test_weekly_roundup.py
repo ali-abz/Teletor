@@ -12,7 +12,7 @@ class WeeklyRoundupTest(unittest.TestCase):
         self.db = sqlite3.connect(':memory:')
         self.addCleanup(self.db.close)
         self.db.execute("""CREATE TABLE receipts (
-                         week, chat_id, kind, message_id, PRIMARY KEY (week,chat_id,kind))""")
+                         week, chat_id, kind, message_id, attempted_at, PRIMARY KEY (week,chat_id,kind))""")
 
     def test_roundup_labels_pending_and_keeps_details_below_all_languages(self):
         now = datetime(2026, 12, 14, 12, 35, tzinfo=timezone.utc)

@@ -1,8 +1,9 @@
 import argparse
 import imaplib
 import logging
+import sqlite3
 
-from utils import account, broadcast, config, extract_bridges
+from utils import account, broadcast, config, extract_bridges, ops_alerts
 from utils.bridge_db import BridgeDatabase, DEFAULT_DB_PATH
 from utils.email_exchange import BRIDGE_ADDRESS
 
@@ -33,11 +34,11 @@ def receive_all(database):
     for transport, accounts in (('obfs4', obfs_accounts), ('vanilla', vanilla_accounts)):
         # Drain any pre-upgrade spool files before reading new replies directly.
         directories = getattr(config, f'{transport}_dirs', None)
-        if directories:
-            extract_bridges.extract_from_directory(database, directories, transport)
+        spool_count = extract_bridges.extract_from_directory(database, directories, transport) if directories else 0
 
         seen_keys = database.seen_mail_keys(transport)
         replies = {}
+        mailbox_ok = True
         for number, acc in enumerate(accounts, start=1):
             try:
                 for key, body in acc.receive(transport, seen_keys, reply_address):
@@ -45,8 +46,14 @@ def receive_all(database):
                     seen_keys.add(key)
             except (OSError, imaplib.IMAP4.error, RuntimeError) as exc:
                 logger.error('%s mailbox %s failed (%s)', transport, number, type(exc).__name__)
-                success = False
-        database.ingest_email_batch(transport, replies.items())
+                mailbox_ok = False
+        valid_count = database.ingest_email_batch(transport, replies.items())
+        if transport == 'vanilla' and mailbox_ok:
+            try:
+                ops_alerts.record_vanilla(spool_count + valid_count)
+            except (OSError, sqlite3.Error) as exc:
+                logger.error('Could not record vanilla intake result (%s)', type(exc).__name__)
+        success = success and mailbox_ok
     return success
 
 

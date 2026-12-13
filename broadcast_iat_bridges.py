@@ -1,55 +1,22 @@
 """Publish the obfs4 weekly roundup and its separate donation message."""
 import argparse
 from datetime import datetime, timedelta, timezone
-import json
 from pathlib import Path
 import sqlite3
-from time import sleep
-from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
 
 from utils.bridge_db import DEFAULT_DB_PATH
+from utils.telegram_api import TelegramRejected, telegram
 from utils.weekly_roundup import CHANNEL, render_donation, render_weekly, snapshot
 
 DEBUG_CHANNEL = 'teletor_debug_channel'
 STATE_PATH = DEFAULT_DB_PATH.with_name('weekly_roundup.sqlite3')
 
 
-class TelegramRejected(RuntimeError):
-    """Telegram explicitly rejected the request."""
-
-
-def telegram(token, method, payload):
-    request = Request(f'https://api.telegram.org/bot{token}/{method}',
-                      json.dumps(payload).encode('utf-8'), {'Content-Type': 'application/json'})
-    for attempt in range(2):
-        try:
-            with urlopen(request, timeout=20) as response:
-                result = json.load(response)
-        except HTTPError as exc:
-            # Never include the request URL, which contains the token.
-            if exc.code == 429 and attempt == 0:
-                try:
-                    wait = json.load(exc).get('parameters', {}).get('retry_after')
-                except ValueError:
-                    wait = None
-                if type(wait) is int and 0 < wait <= 30:
-                    sleep(wait + 1)
-                    continue
-            if exc.code in (400, 401, 403, 404, 429):
-                raise TelegramRejected(f'Telegram rejected {method} (HTTP {exc.code})') from None
-            raise RuntimeError(f'{method} had an unconfirmed response (HTTP {exc.code})') from None
-        except (URLError, TimeoutError, ValueError):
-            raise RuntimeError(f'{method} had an unconfirmed response') from None
-        if not result.get('ok'):
-            raise RuntimeError(f'{method} had an unconfirmed response')
-        return result['result']
-
-
 def send_once(db, week, chat_id, kind, html, send):
     key = (week, chat_id, kind)
     with db:
-        reserved = db.execute('INSERT OR IGNORE INTO receipts (week,chat_id,kind) VALUES (?,?,?)', key).rowcount
+        reserved = db.execute('INSERT OR IGNORE INTO receipts (week,chat_id,kind,attempted_at) VALUES (?,?,?,?)',
+                              (*key, int(datetime.now(timezone.utc).timestamp()))).rowcount
     if not reserved:
         message_id, = db.execute(
             'SELECT message_id FROM receipts WHERE week=? AND chat_id=? AND kind=?', key
@@ -108,7 +75,11 @@ def main():
     with sqlite3.connect(args.state) as db:
         db.execute("""CREATE TABLE IF NOT EXISTS receipts (
                        week TEXT NOT NULL, chat_id INTEGER NOT NULL, kind TEXT NOT NULL,
-                       message_id INTEGER, PRIMARY KEY (week, chat_id, kind))""")
+                       message_id INTEGER, attempted_at INTEGER, PRIMARY KEY (week, chat_id, kind))""")
+        db.execute('BEGIN IMMEDIATE')
+        if 'attempted_at' not in {row[1] for row in db.execute('PRAGMA table_info(receipts)')}:
+            db.execute('ALTER TABLE receipts ADD COLUMN attempted_at INTEGER')
+        db.commit()
         for kind, body in (
             ('roundup', render_weekly(data, now, debug=args.debug)),
             ('donation', render_donation(debug=args.debug)),

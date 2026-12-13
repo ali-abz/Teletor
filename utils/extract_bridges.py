@@ -78,10 +78,10 @@ def extract_from_directory(database, directories, transport):
     pending = Path(directories['new_emails'])
     archive = Path(directories['read_emails'])
     if not pending.is_dir():
-        return
+        return 0
     files = sorted(path for path in pending.iterdir() if path.is_file())
     if not files:
-        return
+        return 0
     archive.mkdir(parents=True, exist_ok=True)
 
     def emails():
@@ -94,9 +94,10 @@ def extract_from_directory(database, directories, transport):
             digest = hashlib.sha256(path.name.encode() + b'\0' + content).hexdigest()
             yield f'email:{transport}:{digest}', content.decode('utf-8', errors='replace')
 
-    database.ingest_email_batch(transport, emails())
+    valid_count = database.ingest_email_batch(transport, emails())
     for path in files:
         try:
             path.replace(archive / path.name)
         except FileNotFoundError:
             continue
+    return valid_count
