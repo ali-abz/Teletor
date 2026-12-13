@@ -138,3 +138,7 @@ The ignored `ops_alerts.sqlite3` stores job runs, vanilla intake outcomes, incid
 The Git-ignored `channel_stats.sqlite3` stores these aggregate counts and the weekly summary delivery receipt. The collector uses a temporary SQLite backup of the existing bot session and does not store post text or individual member identities. Telegram’s admin-only sources of joins and mutes remain available through the manual channel statistics.
 
 The production collector runs every 15 minutes. On Mondays at 13:15 UTC, `channel_growth.py report` sends the previous week’s private summary to the debug channel. Subscriber changes compare the two Monday samples. Posts are grouped by the week their 48-hour measurement was due. `channel_growth.py preview` prints the summary without sending it.
+
+## obfs4 bridge drops
+
+The obfs4 feed uses Telegram rich messages to group copyable lines by check status and explain how to connect in English, Russian, Simplified Chinese, Persian, and French. The next successfully delivered obfs4 drop is followed by the Android setup guide. Its receipt lives in the same ignored `setup_guides.sqlite3` as the pinned guides, so later drops do not repost it. Telegram rejections still use the bridge outbox recovery rules.

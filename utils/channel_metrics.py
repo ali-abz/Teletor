@@ -10,7 +10,7 @@ CHANNELS = {'obfs4': 'tor_bridges', 'vanilla': 'vanilla_bridges'}
 AGE_SECONDS = 48 * 3600
 WINDOW_SECONDS = 3600
 LOOKBACK_DAYS = 9
-LANGUAGES = {'en': 'English', 'ru': 'Russian', 'zh': 'Chinese', 'fa': 'Persian', 'fr': 'French'}
+LANGUAGES = {'en': 'English', 'ru': 'Russian', 'zh': 'Chinese', 'fa': 'Persian', 'fr': 'French', 'multilingual': 'Multilingual'}
 TYPES = {
     'bridge': 'Bridge drops', 'health': 'Daily health reports', 'roundup': 'Weekly roundup',
     'donation': 'Donation post', 'menu': 'Start Here', 'guide': 'Setup guides',

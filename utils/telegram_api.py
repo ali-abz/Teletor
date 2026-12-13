@@ -8,6 +8,26 @@ from urllib.request import Request, urlopen
 class TelegramRejected(RuntimeError):
     """Telegram explicitly rejected the request."""
 
+    def __init__(self, message, *, code=None, reason=None, retry_after=None):
+        super().__init__(message)
+        self.CODE = code
+        self.ID = reason
+        self.value = retry_after
+
+
+def rejection_reason(code, description):
+    description = description.casefold()
+    if code == 429:
+        return 'SLOWMODE_WAIT' if 'slow mode' in description or 'slowmode' in description else 'FLOOD_WAIT'
+    for text, reason in (
+        ('chat not found', 'PEER_ID_INVALID'), ('channel_private', 'CHANNEL_PRIVATE'),
+        ('not enough rights', 'CHAT_WRITE_FORBIDDEN'), ('message is too long', 'MESSAGE_TOO_LONG'),
+        ('failed to get http url content', 'PHOTO_FETCH_FAILED'), ('wrong type of the web page content', 'PHOTO_FETCH_FAILED'),
+    ):
+        if text in description:
+            return reason
+    return f'BOT_API_{code}'
+
 
 def telegram(token, method, payload):
     request = Request(f'https://api.telegram.org/bot{token}/{method}',
@@ -18,16 +38,19 @@ def telegram(token, method, payload):
                 result = json.load(response)
         except HTTPError as exc:
             # Never include the request URL, which contains the token.
-            if exc.code == 429 and attempt == 0:
+            if exc.code in (400, 401, 403, 404, 429):
                 try:
-                    wait = json.load(exc).get('parameters', {}).get('retry_after')
+                    error = json.load(exc)
                 except ValueError:
-                    wait = None
-                if type(wait) is int and 0 < wait <= 30:
+                    error = {}
+                wait = error.get('parameters', {}).get('retry_after')
+                if exc.code == 429 and attempt == 0 and type(wait) is int and 0 < wait <= 30:
                     sleep(wait + 1)
                     continue
-            if exc.code in (400, 401, 403, 404, 429):
-                raise TelegramRejected(f'Telegram rejected {method} (HTTP {exc.code})') from None
+                raise TelegramRejected(
+                    f'Telegram rejected {method} (HTTP {exc.code})', code=exc.code,
+                    reason=rejection_reason(exc.code, error.get('description', '')), retry_after=wait,
+                ) from None
             raise RuntimeError(f'{method} had an unconfirmed response (HTTP {exc.code})') from None
         except (URLError, TimeoutError, ValueError):
             raise RuntimeError(f'{method} had an unconfirmed response') from None

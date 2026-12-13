@@ -231,6 +231,7 @@ class BridgeDatabase:
         return db.execute(
             """WITH recent AS (
                    SELECT tcp.bridge_id, (tor.result IS 'ok' AND tor.bootstrap_percent IS 100) AS connected,
+                          tor.checked_at AS tor_checked_at,
                           row_number() OVER (
                               PARTITION BY tcp.bridge_id ORDER BY tcp.checked_at DESC, tcp.id DESC
                           ) AS rank
@@ -241,7 +242,7 @@ class BridgeDatabase:
                      AND (tcp.result IN ('failed','timeout') OR tor.result IN ('failed','timeout')
                           OR (tor.result='ok' AND tor.bootstrap_percent=100))
                )
-               SELECT pb.bridge_id AS id, pb.position,
+               SELECT pb.bridge_id AS id, pb.position, newest.tor_checked_at,
                       CASE newest.connected WHEN 1 THEN 'verified' WHEN 0 THEN 'failed' ELSE 'pending' END AS health,
                       NOT EXISTS (
                           SELECT 1 FROM publication_bridges history
@@ -361,7 +362,7 @@ class BridgeDatabase:
                 )
                 lines_by_id = {row['id']: row['line'] for row in approved}
                 if with_health:
-                    lines = [(row['health'], lines_by_id[row['id']]) for row in bridges]
+                    lines = [(row['health'], lines_by_id[row['id']], row['tor_checked_at']) for row in bridges]
                 else:
                     lines = [lines_by_id[row['id']] for row in bridges]
                 return publication['id'], publication['batch_at'], lines

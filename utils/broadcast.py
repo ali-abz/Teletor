@@ -5,7 +5,8 @@ from itertools import groupby
 from pyrogram import Client
 from pyrogram.errors import RPCError
 
-from . import config
+from . import config, obfs4_posts
+from .telegram_api import TelegramRejected, telegram
 
 
 FOOTER = (
@@ -39,8 +40,8 @@ def _record_rejection(database, publication_id, error):
         scope = 'channel' if reason == 'SLOWMODE_WAIT' else 'bot'
         database.retry_publication(publication_id, reason, delay=delay, scope=scope)
         logger.warning('Publication %s deferred for %s seconds (%s)', publication_id, delay, reason)
-    elif code == 401 or code == 403 or reason in CHANNEL_ERRORS:
-        scope = 'bot' if code == 401 else 'channel'
+    elif code in (401, 403, 404) or reason in CHANNEL_ERRORS:
+        scope = 'bot' if code in (401, 404) else 'channel'
         database.retry_publication(publication_id, reason, delay=3600, scope=scope)
         logger.error('Publication %s needs Telegram access restored (%s); retry in one hour', publication_id, reason)
     elif code == 400 and reason != 'RANDOM_ID_DUPLICATE':
@@ -62,7 +63,7 @@ HEALTH_LABELS = {
 def format_bridge_post(batch_at, lines):
     sections = [f'{batch_at[:10]}:']
     for health, entries in groupby(lines, key=lambda entry: entry[0]):
-        lines_in_section = '\n'.join(line for _, line in entries)
+        lines_in_section = '\n'.join(line for _, line, _ in entries)
         sections.append(f'**{HEALTH_LABELS[health]}**\n```Bridges\n{lines_in_section}```')
     return '\n\n'.join([*sections, FOOTER])
 
@@ -71,24 +72,40 @@ def send_to_telegram(database, channel, channel_id, *, retries_only=False):
     """Send one ready batch, advancing past definite batch failures."""
     while publication := database.claim_publication(channel, retries_only=retries_only, with_health=True):
         publication_id, batch_at, lines = publication
-        message = format_bridge_post(batch_at, lines)
         attempting = False
         recorded = False
+        destination = None
         try:
-            app = Client(config.bot_session_name)
-            with app:
+            if channel == 'obfs4':
+                html = obfs4_posts.render_drop(batch_at, lines)
                 attempting = True
-                response = app.send_message(channel_id, message)
-                message_id = getattr(response, 'id', None) or response.message_id
+                response = telegram(config.bot_token, 'sendRichMessage', {
+                    'chat_id': channel_id, 'rich_message': {'html': html},
+                })
+                destination = response['chat']
+                if str(channel_id).casefold() not in {
+                    str(destination['id']), '@'+destination.get('username', '').casefold(),
+                }:
+                    raise RuntimeError('Unexpected bridge drop destination.')
+                message_id = response['message_id']
                 database.finish_publication(publication_id, 'sent', message_id=message_id)
                 recorded = True
+            else:
+                message = format_bridge_post(batch_at, lines)
+                app = Client(config.bot_session_name)
+                with app:
+                    attempting = True
+                    response = app.send_message(channel_id, message)
+                    message_id = getattr(response, 'id', None) or response.message_id
+                    database.finish_publication(publication_id, 'sent', message_id=message_id)
+                    recorded = True
         except Exception as exc:
             if recorded:
                 logger.warning('Publication %s was sent; Telegram session shutdown failed (%s)',
                                publication_id, type(exc).__name__)
                 return
 
-            if isinstance(exc, RPCError):
+            if isinstance(exc, (RPCError, TelegramRejected)):
                 outcome = _record_rejection(database, publication_id, exc)
                 if outcome == 'failed':
                     continue
@@ -106,6 +123,15 @@ def send_to_telegram(database, channel, channel_id, *, retries_only=False):
             return
 
         print(f'Publication {publication_id} sent to Telegram.')
+        if destination and destination.get('username'):
+            try:
+                guide_id = obfs4_posts.publish_android_once(
+                    destination, message_id, lambda method, payload: telegram(config.bot_token, method, payload),
+                )
+                if guide_id is not None:
+                    print(f'Android guide sent: https://t.me/{destination["username"]}/{guide_id}')
+            except Exception as exc:
+                logger.warning('Android guide pending after publication %s (%s)', publication_id, type(exc).__name__)
         return
 
 

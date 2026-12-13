@@ -34,11 +34,18 @@ class DeliveryTest(unittest.TestCase):
         spec = importlib.util.spec_from_file_location('utils.test_broadcast', root / 'utils' / 'broadcast.py')
         self.broadcast = importlib.util.module_from_spec(spec)
         with patch.dict(sys.modules, {
-            'utils.config': SimpleNamespace(bot_session_name='fixture'),
+            'utils.config': SimpleNamespace(bot_session_name='fixture', bot_token='fixture'),
             'pyrogram': SimpleNamespace(Client=self.client),
             'pyrogram.errors': SimpleNamespace(RPCError=MockRPCError),
         }):
             spec.loader.exec_module(self.broadcast)
+
+        def rich_send(token, method, payload):
+            self.assertEqual(method, 'sendRichMessage')
+            response = self.sender(payload['chat_id'], payload['rich_message']['html'])
+            return {'message_id': response.id, 'chat': {'id': payload['chat_id']}}
+
+        self.broadcast.telegram = rich_send
 
     def queue(self, transport, number):
         line = f'192.0.2.{number}:443'

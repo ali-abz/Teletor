@@ -209,7 +209,7 @@ class BridgeHealthTest(unittest.TestCase):
         self.assertIsNone(self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=t1))
         self.save_result(SECOND, 'second-finished', t1, 'ok', 'ok')
         post, _, entries = self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=t1)
-        self.assertEqual(entries, [('verified', SECOND), ('verified', OBFS4)])
+        self.assertEqual([(status, line) for status, line, _ in entries], [('verified', SECOND), ('verified', OBFS4)])
         with self.database.connect() as db:
             row = db.execute('SELECT health_wait_until, attempted_at FROM publications WHERE id=?', (post,)).fetchone()
         self.assertGreater(row['health_wait_until'], row['attempted_at'])
@@ -226,7 +226,8 @@ class BridgeHealthTest(unittest.TestCase):
             'obfs4', retries_only=True, with_health=True, now=deadline - timedelta(seconds=1),
         ))
         post, _, entries = self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=deadline)
-        self.assertEqual(entries, [('verified', OBFS4), ('pending', SECOND), ('failed', THIRD)])
+        self.assertEqual([(status, line) for status, line, _ in entries],
+                         [('verified', OBFS4), ('pending', SECOND), ('failed', THIRD)])
         self.database.finish_publication(post, 'sent', message_id=42)
         self.assertIsNone(self.database.claim_publication('obfs4', retries_only=True, with_health=True, now=deadline))
 
