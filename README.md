@@ -97,3 +97,16 @@ Teletor compares complete bridge sets within each channel and ignores line order
 Run `python3 run.py --retry-deliveries` independently of the mail job. It publishes only due jobs that already have a send attempt, so ordinary new batches stay on their normal schedule. To inspect recovery, look at `last_error`, `attempt_count`, `scheduled_at`, and `retry_scope` in `publications`.
 
 Run the offline regression tests with `python3 -m unittest discover -s tests`.
+
+## Pinned setup guides
+
+Use the on-demand publisher from the repository root. Start a new edition with the ID of a recent existing message in that channel.
+
+```sh
+python3 publish_setup_guides.py obfs4 --after MESSAGE_ID
+python3 publish_setup_guides.py vanilla --after MESSAGE_ID
+```
+
+The publisher sends START HERE first, follows it with the English, Russian, Simplified Chinese, Persian, and French guides, then fills in the menu links and pins the menu silently. Each channel and edition has its own receipts in the local, ignored `setup_guides.sqlite3` file. Keep that file with the deployment and its backups. Repeat the same command without `--after` to resume or check an edition. A completed edition leaves the public channel as it is. Use an explicit new `--edition` label only when you want to publish a new set of posts. The debug flag targets the debug channel and skips the pin.
+
+If a send lost its Telegram reply, the publisher looks for the matching post before attempting another send. If the post is farther back or the match is ambiguous, inspect the channel and supply its ID with `--recover-id`. If you confirm the unacknowledged post never appeared, rerun with `--confirm-not-posted` to retry it. There is no scheduled publishing job for guides.
