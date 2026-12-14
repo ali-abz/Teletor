@@ -153,6 +153,14 @@ The Git-ignored `channel_stats.sqlite3` stores these aggregate counts and the we
 
 The production collector runs every 15 minutes. On Mondays at 13:15 UTC, `channel_growth.py report` sends the previous week’s private summary to the debug channel. Subscriber changes compare the two Monday samples. Posts are grouped by the week their 48-hour measurement was due. `channel_growth.py preview` prints the summary without sending it.
 
+The report includes a rolling four-week scorecard with subscriber gains against the +150 obfs4 and +80 vanilla targets, age-matched views and forwards by post type, and drops with at least one successful Tor bootstrap in the 24 hours before the send attempt. For vanilla it also counts tracked days without a verified drop. The obfs4 weekly update gets its own line with raw views and forwards at 48–49 hours. The donation post and late measurements stay out of that line.
+
+Telegram’s leaves and mutes come from the admin statistics. Enter aggregate counts for a completed Monday–Sunday week when available. The scorecard shows how many weeks have been entered.
+
+```bash
+python3 channel_growth.py record-trust --channel tor_bridges --week-start YYYY-MM-DD --leaves COUNT --mutes COUNT
+```
+
 ## obfs4 bridge drops
 
 The obfs4 feed uses Telegram rich messages to group copyable lines by check status and explain how to connect in English, Russian, Simplified Chinese, Persian, and French. The next successfully delivered obfs4 drop is followed by the Android setup guide. Its receipt lives in the same ignored `setup_guides.sqlite3` as the pinned guides, so later drops do not repost it. Telegram rejections still use the bridge outbox recovery rules.

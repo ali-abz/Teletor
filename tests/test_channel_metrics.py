@@ -4,9 +4,13 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+import sqlite3
 
 from channel_growth import send_summary
-from utils.channel_metrics import Post, capture_posts, member_count, open_metrics, timestamp, weekly_summary
+from utils.bridge_db import BridgeDatabase
+from utils.channel_metrics import (
+    Post, bridge_coverage, capture_posts, due_posts, member_count, open_metrics, record_trust, timestamp, weekly_summary,
+)
 
 
 class ChannelMetricsTest(unittest.TestCase):
@@ -62,3 +66,52 @@ class ChannelMetricsTest(unittest.TestCase):
             self.assertEqual(send_summary(db,self.now,'token'),7)
             self.assertEqual(telegram.call_count,2)
             self.assertEqual(telegram.call_args_list[0].args[2],{'chat_id':'@teletor_debug_channel'})
+
+    def test_roundup_receipt_gets_its_own_48h_result_and_excludes_donation(self):
+        bridge_db = BridgeDatabase(self.path.with_name('bridges.sqlite3'))
+        sent = timestamp(self.now - timedelta(hours=48, minutes=15))
+        with sqlite3.connect(self.path.with_name('weekly_roundup.sqlite3')) as receipts:
+            receipts.execute('CREATE TABLE receipts (chat_id, kind, message_id, attempted_at)')
+            receipts.executemany('INSERT INTO receipts VALUES (?,?,?,?)', [
+                (123, 'roundup', 10, sent), (123, 'donation', 11, sent), (999, 'roundup', 12, sent),
+            ])
+        with open_metrics(self.path) as db:
+            posts = due_posts(db, 'obfs4', 123, self.path.parent, bridge_db.path, self.now)
+            self.assertEqual([(post.message_id, post.kind) for post in posts], [(10, 'roundup'), (11, 'donation')])
+            app = SimpleNamespace(get_messages=lambda *args: [
+                SimpleNamespace(id=mid, empty=False, date=datetime.fromtimestamp(sent, timezone.utc),
+                                views=1234 if mid == 10 else 9999, forwards=7 if mid == 10 else 99, reactions=None)
+                for mid in (10, 11)
+            ])
+            capture_posts(db, app, 123, posts, lambda: self.now)
+            summary = weekly_summary(db, self.now, receipts=[(13, 'roundup', timestamp(self.now))])
+            self.assertIn('#10 · 1,234 views · 7 forwards', summary)
+            self.assertIn('#13 · check due', summary)
+            self.assertNotIn('#11 ·', summary)
+            self.assertNotIn('#12 ·', summary)
+
+    def test_four_week_scorecard_uses_tracked_days_and_pre_send_checks(self):
+        bridge_db = BridgeDatabase(self.path.with_name('bridges.sqlite3'))
+        bridge_db.ingest_email_batch('vanilla', [('fixture', '192.0.2.1:443')])
+        with bridge_db.connect(write=True) as db:
+            db.execute("""UPDATE publications SET state='sent', attempted_at='2026-12-13T10:00:00+00:00',
+                          sent_at='2026-12-13T10:00:01+00:00', telegram_message_id=20""")
+            db.executemany("""INSERT INTO bridge_checks
+                            (run_id,bridge_id,method,result,checked_at,duration_ms,bootstrap_percent)
+                            VALUES (?,1,?,?,?,20,?)""", [
+                ('before', 'tcp', 'ok', '2026-12-12T09:00:00+00:00', None),
+                ('after', 'tcp', 'ok', '2026-12-13T10:05:00+00:00', None),
+                ('after', 'tor', 'ok', '2026-12-13T10:06:00+00:00', 100),
+            ])
+        end = self.now.date()
+        self.assertEqual(bridge_coverage(bridge_db.path, end - timedelta(weeks=4), end)[1], (2, 2))
+        with bridge_db.connect(write=True) as db:
+            db.execute("UPDATE bridge_checks SET checked_at='2026-12-13T09:06:00+00:00' WHERE run_id='after'")
+        with open_metrics(self.path) as db:
+            record_trust(db, 'vanilla_bridges', end - timedelta(days=7), 12, 3)
+            summary = weekly_summary(db, self.now, bridge_db=bridge_db.path)
+            self.assertIn('four-week target +150', summary)
+            self.assertIn('four-week target +80', summary)
+            self.assertIn('1/1 drops had a verified bridge before posting', summary)
+            self.assertIn('1/2 tracked days without a verified vanilla drop', summary)
+            self.assertIn('12 leaves · 3 mutes · 1/4 weeks recorded', summary)

@@ -312,7 +312,8 @@ class BridgeDatabase:
                         (source_key,),
                     )
 
-    def _publication_health(self, db, publication_id, channel, cutoff, now, grouped):
+    @staticmethod
+    def _publication_health(db, publication_id, channel, cutoff, now, grouped):
         return db.execute(
             """WITH recent AS (
                    SELECT tcp.bridge_id, (tor.result IS 'ok' AND tor.bootstrap_percent IS 100) AS connected,

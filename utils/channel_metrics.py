@@ -1,12 +1,15 @@
 """Collect aggregate Telegram counts without storing post text or member details."""
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 import sqlite3
 from statistics import median
 
+from .bridge_db import BridgeDatabase
+
 CHANNELS = {'obfs4': 'tor_bridges', 'vanilla': 'vanilla_bridges'}
+GROWTH_TARGETS = {'obfs4': 150, 'vanilla': 80}
 AGE_SECONDS = 48 * 3600
 WINDOW_SECONDS = 3600
 LOOKBACK_DAYS = 9
@@ -47,6 +50,11 @@ def open_metrics(path):
             CREATE TABLE IF NOT EXISTS weekly_summaries (
                 week_end TEXT PRIMARY KEY, message_id INTEGER
             );
+            CREATE TABLE IF NOT EXISTS weekly_trust (
+                channel TEXT NOT NULL, week_start TEXT NOT NULL,
+                leaves INTEGER NOT NULL CHECK (leaves>=0), mutes INTEGER NOT NULL CHECK (mutes>=0),
+                PRIMARY KEY (channel, week_start)
+            );
         """)
         yield db
 
@@ -57,6 +65,20 @@ def readonly(path):
 
 def timestamp(moment):
     return int(moment.timestamp())
+
+
+def weekly_receipts(source_dir, chat_id, since):
+    path = source_dir / 'weekly_roundup.sqlite3'
+    if not path.is_file():
+        return []
+    with readonly(path) as source:
+        columns = {row[1] for row in source.execute('PRAGMA table_info(receipts)')}
+        if 'attempted_at' not in columns:
+            return []
+        return source.execute("""
+            SELECT message_id,kind,attempted_at FROM receipts
+            WHERE chat_id=? AND message_id IS NOT NULL AND attempted_at>=? ORDER BY attempted_at
+        """, (chat_id, since)).fetchall()
 
 
 def due_posts(db, channel, chat_id, source_dir, bridge_db, now):
@@ -77,16 +99,8 @@ def due_posts(db, channel, chat_id, source_dir, bridge_db, now):
         """, ('@'+name, oldest.isoformat(timespec='seconds'))):
             candidates.append(Post(name, mid, 'health', language, timestamp(datetime.fromisoformat(when))))
 
-    weekly_path = source_dir / 'weekly_roundup.sqlite3'
-    if weekly_path.is_file():
-        with readonly(weekly_path) as source:
-            columns = {row[1] for row in source.execute('PRAGMA table_info(receipts)')}
-            if 'attempted_at' in columns:
-                for mid, kind, when in source.execute("""
-                    SELECT message_id, kind, attempted_at FROM receipts
-                    WHERE chat_id=? AND message_id IS NOT NULL AND attempted_at>=?
-                """, (chat_id, timestamp(oldest))):
-                    candidates.append(Post(name, mid, kind, '', when))
+    candidates.extend(Post(name, mid, kind, '', when)
+                      for mid, kind, when in weekly_receipts(source_dir, chat_id, timestamp(oldest)))
 
     setup_path = source_dir / 'setup_guides.sqlite3'
     if setup_path.is_file():
@@ -153,7 +167,112 @@ def week_dates(now):
     return end - timedelta(days=7), end
 
 
-def weekly_summary(db, now, *, preview=False):
+def record_trust(db, channel, week, leaves, mutes):
+    with db:
+        db.execute("""INSERT INTO weekly_trust (channel,week_start,leaves,mutes) VALUES (?,?,?,?)
+                      ON CONFLICT(channel,week_start) DO UPDATE SET leaves=excluded.leaves,mutes=excluded.mutes""",
+                   (channel, week.isoformat(), leaves, mutes))
+
+
+def bridge_coverage(path, start, end):
+    coverage = {kind: [0, 0] for kind in CHANNELS}
+    vanilla_days = set()
+    with readonly(path) as db:
+        db.row_factory = sqlite3.Row
+        first_check = db.execute('SELECT min(checked_at) FROM bridge_checks').fetchone()[0]
+        first_day = datetime.fromisoformat(first_check).date() if first_check else end
+        tracked = max(start, first_day)
+        for post in db.execute("""SELECT id,channel,sent_at,coalesce(attempted_at,sent_at) AS cutoff
+                                  FROM publications WHERE state='sent' AND telegram_message_id IS NOT NULL
+                                    AND sent_at>=? AND sent_at<?""", (tracked.isoformat(), end.isoformat())):
+            kind = post['channel']
+            cutoff = datetime.fromisoformat(post['cutoff'])
+            yesterday = (cutoff - timedelta(days=1)).isoformat(timespec='seconds')
+            checks = BridgeDatabase._publication_health(db, post['id'], kind, yesterday, post['cutoff'], False)
+            verified = any(check['health'] == 'verified' for check in checks)
+            coverage[kind][0] += verified
+            coverage[kind][1] += 1
+            if kind == 'vanilla' and verified:
+                vanilla_days.add(post['sent_at'][:10])
+    days = max(0, (end - tracked).days)
+    return coverage, (days - len(vanilla_days), days)
+
+
+def four_week_scorecard(db, end, bridge_db):
+    start = end - timedelta(weeks=4)
+    window_start, window_end = (timestamp(datetime.combine(day, datetime.min.time(), timezone.utc))-AGE_SECONDS
+                                for day in (start, end))
+    result = [f'\n🎯 Four-week scorecard · {start:%d %b}–{end-timedelta(days=1):%d %b %Y} UTC']
+    coverage, vanilla_days = bridge_coverage(bridge_db, start, end) if bridge_db is not None else ({}, (0, 0))
+    for kind, name in CHANNELS.items():
+        result.append(f'\n@{name}')
+        sizes = db.execute("""SELECT day,members FROM subscriber_counts WHERE channel=?
+                              AND day BETWEEN ? AND ? ORDER BY day""",
+                           (name, start.isoformat(), end.isoformat())).fetchall()
+        growth = 'baseline still forming'
+        if len(sizes) >= 2:
+            first, last = sizes[0], sizes[-1]
+            elapsed = (date.fromisoformat(last['day']) - date.fromisoformat(first['day'])).days
+            unit = 'day' if elapsed == 1 else 'days'
+            growth = f'{last["members"]-first["members"]:+,} net in {elapsed} {unit}'
+        result.append(f'👥 {growth} · four-week target +{GROWTH_TARGETS[kind]:,}')
+
+        rows = db.execute("""SELECT kind,views,forwards FROM post_metrics WHERE channel=?
+                             AND kind IN ('bridge','health','roundup') AND status='48h' AND views IS NOT NULL
+                             AND published_at>=? AND published_at<? ORDER BY kind""",
+                          (name, window_start, window_end)).fetchall()
+        for group in ('bridge', 'health', 'roundup'):
+            samples = [row for row in rows if row['kind'] == group]
+            if not samples:
+                continue
+            paired = [row for row in samples if row['forwards'] is not None]
+            views = sum(row['views'] for row in paired)
+            rate = f'{1000*sum(row["forwards"] for row in paired)/views:.1f} forwards/1k views' if views else 'forward rate unavailable'
+            result.append(f'{TYPES[group]} · {len(samples)} measured · {median(row["views"] for row in samples):,.0f} median views · {rate}')
+        if not rows:
+            result.append('👁 48-hour engagement baseline still forming')
+
+        passed, total = coverage.get(kind, (0, 0))
+        result.append(f'🌉 {passed}/{total} drops had a verified bridge before posting' if total
+                      else '🌉 Verified-drop coverage unavailable')
+        if kind == 'vanilla' and vanilla_days[1]:
+            result.append(f'{vanilla_days[0]}/{vanilla_days[1]} tracked days without a verified vanilla drop')
+        weeks, leaves, mutes = db.execute("""SELECT count(*),sum(leaves),sum(mutes) FROM weekly_trust
+                                            WHERE channel=? AND week_start>=? AND week_start<?""",
+                                         (name, start.isoformat(), end.isoformat())).fetchone()
+        result.append(f'🔕 {leaves:,} leaves · {mutes:,} mutes · {weeks}/4 weeks recorded' if weeks
+                      else '🔕 Leaves and mutes · awaiting admin stats')
+    return result
+
+
+def roundup_engagement(db, now, receipts):
+    lines = ['\n📣 obfs4 weekly update · 48-hour results']
+    name = CHANNELS['obfs4']
+    cutoff = timestamp(now - timedelta(weeks=4, hours=48, minutes=60))
+    rows = db.execute("""SELECT message_id,published_at,status,views,forwards FROM post_metrics
+                         WHERE channel=? AND kind='roundup' AND published_at>=?""", (name, cutoff)).fetchall()
+    measured = {row['message_id']: row for row in rows}
+    published = {mid: when for mid, kind, when in receipts if kind == 'roundup' and when >= cutoff}
+    published.update((row['message_id'], row['published_at']) for row in rows)
+    for mid, when in sorted(published.items(), key=lambda item: item[1], reverse=True):
+        row = measured.get(mid)
+        day = datetime.fromtimestamp(when, timezone.utc)
+        due = day + timedelta(hours=48)
+        if row and row['status'] == '48h':
+            views = f'{row["views"]:,} views' if row['views'] is not None else 'views unavailable'
+            forwards = f'{row["forwards"]:,} forwards' if row['forwards'] is not None else 'forwards unavailable'
+            status = f'{views} · {forwards}'
+        elif now < due + timedelta(seconds=WINDOW_SECONDS) and row is None:
+            status = f'check due {due:%d %b %H:%M} UTC'
+        else:
+            status = '48-hour measurement unavailable'
+        lines.append(f'{day:%d %b} · #{mid} · {status}')
+    if not published:
+        lines.append('Awaiting the first tracked weekly update.')
+    return lines
+
+
+def weekly_summary(db, now, *, preview=False, bridge_db=None, receipts=()):
     start, end = week_dates(now)
     window_start, window_end = (timestamp(datetime.combine(date, datetime.min.time(), timezone.utc))-AGE_SECONDS
                                 for date in (start, end))
@@ -162,6 +281,9 @@ def weekly_summary(db, now, *, preview=False):
         f'{prefix}📊 Teletor growth · {start:%d %b}–{end-timedelta(days=1):%d %b %Y} UTC',
         'Post stats use the 48–49 hour window. Posts are grouped by the week their 48-hour check was due.',
     ]
+    result.extend(roundup_engagement(db, now, receipts))
+    result.extend(four_week_scorecard(db, end, bridge_db))
+    result.append('\n📅 Last week by channel')
     for name in CHANNELS.values():
         sizes = dict(db.execute('SELECT day,members FROM subscriber_counts WHERE channel=? AND day IN (?,?)',
                                 (name, start.isoformat(), end.isoformat())))
