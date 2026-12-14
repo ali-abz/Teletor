@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from publish_setup_guides import Content, content_for, open_state, publish
+from publish_setup_guides import Content, LANGUAGES, content_for, open_state, publish
 
 
 class Telegram:
@@ -87,6 +87,20 @@ class RecoveredSetupGuidesTest(unittest.TestCase):
         self.assertEqual(len(self.app.messages), 3)
         self.publish(confirm_not_posted=True)
         self.assertEqual(len(self.app.messages), 7)
+
+    def test_completed_edition_accepts_language_buttons_and_an_extra_guide(self):
+        self.app.interrupt = False
+        self.publish(after=1)
+        menu = self.app.messages[2]
+        language_buttons = [SimpleNamespace(text=label, url=entity.url)
+                            for label, entity in zip(LANGUAGES.values(), menu.entities)]
+        extra = SimpleNamespace(text='WebTunnel', url='https://t.me/tor_bridges/42')
+        menu.text = 'START HERE'
+        menu.entities = []
+        menu.reply_markup = SimpleNamespace(inline_keyboard=[language_buttons[:3], language_buttons[3:], [extra]])
+        self.assertEqual(self.publish(), 'https://t.me/tor_bridges/2')
+        self.assertEqual(len(self.app.messages), 7)
+        self.assertEqual(self.app.pin_calls, 1)
 
 
     def test_resumes_at_pin_once_permission_is_granted(self):

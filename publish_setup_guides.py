@@ -55,6 +55,15 @@ def content_for(transport, debug):
     }
 
 
+def matches_button_menu(message, links):
+    markup = getattr(message, 'reply_markup', None)
+    if not markup or message.text != 'START HERE':
+        return False
+    buttons = [(button.text, button.url) for row in markup.inline_keyboard for button in row
+               if button.text in LANGUAGES.values()]
+    return buttons == list(zip(LANGUAGES.values(), links))
+
+
 @contextmanager
 def open_state(path):
     path.touch(mode=0o600, exist_ok=True)
@@ -163,7 +172,8 @@ def publish(app, chat, db, key, contents, *, after=None, debug=False,
             continue
         if not contents[slot].matches(message):
             raise RuntimeError(f'The saved {slot} post is missing or differs from this edition')
-    if not menu.matches(messages[0]):
+    finished_button_menu = edition['finished'] and not debug and matches_button_menu(messages[0], menu.links)
+    if not menu.matches(messages[0]) and not finished_button_menu:
         if edition['finished'] or not contents['menu'].matches(messages[0]):
             raise RuntimeError('The saved START HERE post is missing or differs from this edition')
         app.edit_message_text(chat.id, ids['menu'], menu.html, parse_mode=ParseMode.HTML,
