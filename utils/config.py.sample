@@ -10,6 +10,7 @@ vanilla_channel = '@vanilla_bridges'
 _base_dir = Path(__file__).resolve().parents[1]
 bridge_db_path = _base_dir / 'bridges.sqlite3'
 bridge_reply_address = 'bridges@torproject.org'
+obfs4_web_interval_hours = 24  # Minimum time between web fetches during a normal gathering run. Set 0 to disable.
 
 
 def _account(username, password, command):

@@ -45,9 +45,9 @@ Run the on-demand intake with a SQLite copy and a tools directory containing Tor
 python3 webtunnel_intake.py --db ./webtunnel-test.sqlite3 --tools-dir /path/to/health-tools --debug
 ```
 
-The command reads [Tor's web distributor](https://bridges.torproject.org/options) and [Emerald Onion's public bridge page](https://emeraldonion.org/bridges/). It records each successful source batch and stores one bridge per fingerprint and HTTPS URL, including when both sources return it with different placeholder addresses. New entries get a TCP check against the URL host and a separate Tor bootstrap check if TCP succeeds. Existing entries keep their check history. Schema version 7 preserves existing bridge, intake, delivery and health records.
+The command records each successful source batch and stores one bridge per fingerprint and HTTPS URL, including when both sources return it with different placeholder addresses. New entries get a TCP check against the URL host and a separate Tor bootstrap check if TCP succeeds. Existing entries keep their check history.
 
-`--debug` posts a summary with counts and check results to `@teletor_debug_channel`. Omit it to print the summary locally. The intake leaves the publication queue alone. An unavailable source or a page without usable lines is reported separately, and the other source still runs. This command runs on demand.
+`--debug` posts a summary with counts and check results to `@teletor_debug_channel`. Omit it to print the summary locally. Reports show aggregate collection issues and keep source details in SQLite. This command runs on demand.
 
 The worker also schedules the bridges in each channel's latest posted batch. The report gives that exact batch its own summary, using checks from the last 24 hours taken after it was posted. It links to the original post when its Telegram message ID is available. The first failure in a streak is retried after 15 minutes. Two recent completed failures move a bridge lower in future batches, with other valid entries still available. Checks from one server can give different results from a subscriber's network.
 
@@ -95,6 +95,8 @@ PRAGMA foreign_key_check;
 ## Publishing and recovery
 
 `run.py` fetches bridge replies over read-only IMAP, validates the extracted lines, and sends one queued batch per channel. The default reply address is `bridges@torproject.org`. Set `bridge_reply_address` in the private config if your distributor uses a different reply address. SQLite records a source key based on the transport, hashed mailbox alias, UIDVALIDITY, and message UID, so it can skip previously ingested replies. The database stores parsed bridge lines and counts. Message bodies stay in mail.
+
+A normal gathering run also checks whether obfs4 web intake is due. Set `obfs4_web_interval_hours` in private config to change the default 24-hour minimum gap, or set it to `0` to disable collection. SQLite records the attempt before fetching, so a failed request or overlapping run still respects the interval. The first regular gathering run after the interval elapses fetches one batch. Web intake deduplicates against existing bridge records and schedules health checks for new configurations. Web results go into the inventory, and email intake continues to supply the publication queue.
 
 Existing deployments can keep their legacy directory settings. Any pending spool files in those directories are committed to SQLite before being archived. `just_get_bridges.py` sends requests on request-only schedules. `broadcast_iat_bridges.py` uses sent obfs4 batches for its weekly roundup. `replace_bridges.py` uses the latest eligible obfs4 entries from sent history and writes them to the host's Tor configuration.
 

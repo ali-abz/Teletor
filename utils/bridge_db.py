@@ -97,7 +97,14 @@ class BridgeDatabase:
             if version == 6:
                 self._migrate_webtunnel(db)
                 version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version != 7:
+            if version == 7:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('PRAGMA user_version').fetchone()[0] == 7:
+                    db.execute('CREATE TABLE web_fetch_attempts (feed TEXT PRIMARY KEY, attempted_at TEXT NOT NULL)')
+                    db.execute('PRAGMA user_version = 8')
+                db.commit()
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version != 8:
                 raise ValueError(f'Unsupported bridge database schema version: {version}')
 
     @staticmethod
@@ -262,10 +269,23 @@ class BridgeDatabase:
                 self._queue(db, transport, bridge_ids, now, 'queued')
             return len(bridge_ids)
 
-    def ingest_webtunnel(self, source, lines):
+    def reserve_web_fetch(self, feed, interval_hours):
+        if interval_hours < 0:
+            raise ValueError('Web collection interval must be nonnegative')
+        now = utc_now()
+        cutoff = (datetime.fromisoformat(now) - timedelta(hours=interval_hours)).isoformat(timespec='seconds')
+        with self.connect(write=True) as db:
+            return bool(db.execute(
+                '''INSERT INTO web_fetch_attempts (feed, attempted_at) VALUES (?, ?)
+                   ON CONFLICT(feed) DO UPDATE SET attempted_at=excluded.attempted_at
+                   WHERE web_fetch_attempts.attempted_at<=?''',
+                (feed, now, cutoff),
+            ).rowcount)
+
+    def ingest_web(self, transport, source, lines):
         with self.connect(write=True) as db:
             _, ids, new_count = self._ingest(
-                db, 'webtunnel', f'webtunnel:{source}:{uuid4().hex}', '\n'.join(lines), utc_now(),
+                db, transport, f'web:{transport}:{source}:{uuid4().hex}', '\n'.join(lines), utc_now(),
                 'approved', check_new=True,
             )
             return ids, new_count

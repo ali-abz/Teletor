@@ -67,7 +67,7 @@ class BridgeHealthTest(unittest.TestCase):
             )
         database = BridgeDatabase(database_path)
         with database.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 7)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 8)
             self.assertEqual(db.execute('SELECT eligibility FROM bridges').fetchone()[0], 'review')
 
     def test_bad_rows_added_after_migration_are_filtered_before_sending(self):

@@ -3,7 +3,7 @@ import imaplib
 import logging
 import sqlite3
 
-from utils import account, broadcast, config, extract_bridges, ops_alerts
+from utils import account, broadcast, config, extract_bridges, ops_alerts, web_sources
 from utils.bridge_db import BridgeDatabase, DEFAULT_DB_PATH
 from utils.email_exchange import BRIDGE_ADDRESS
 
@@ -76,6 +76,7 @@ def main():
 
     sent_requests = send_all()
     received_replies = receive_all(database)
+    web_sources.collect_obfs4(database, getattr(config, 'obfs4_web_interval_hours', 24))
     broadcast_all(database)
     return 0 if sent_requests and received_replies else 1
 
