@@ -23,7 +23,9 @@ class Obfs4PostsTest(unittest.TestCase):
         self.assertIn('00:30 UTC', post)
         positions = [post.index(label) for label in ('verified line','pending line','failed line',*LANGUAGES)]
         self.assertEqual(positions, sorted(positions))
-        self.assertEqual(post.count('<hr/>'),4)
+        self.assertEqual(post.count('<hr/>'),5)
+        self.assertEqual(post.count('https://t.me/vanilla_bridges'), 1)
+        self.assertTrue(post.endswith('<a href="https://t.me/vanilla_bridges">@vanilla_bridges</a></p>'))
         self.assertNotIn('to try first',render_drop('2026-12-13',[('pending','x',None)]))
 
     def test_companion_is_saved_once_and_links_to_its_batch(self):

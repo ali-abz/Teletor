@@ -73,6 +73,15 @@ class DeliveryTest(unittest.TestCase):
                 'FROM publications ORDER BY id'
             )]
 
+    def test_vanilla_drop_ends_with_one_obfs4_cross_link(self):
+        self.queue('vanilla', 1)
+        self.send('vanilla')
+        body = self.sender.call_args.args[1]
+        link = '[@tor_bridges](https://t.me/tor_bridges)'
+        self.assertTrue(body.endswith(link))
+        self.assertEqual(body.count(link), 1)
+        self.assertTrue(self.sender.call_args.kwargs['disable_web_page_preview'])
+
     def test_rate_limit_defers_bot_and_due_retry_runs_without_fresh_posts(self):
         self.queue('obfs4', 1)
         self.queue('obfs4', 2)

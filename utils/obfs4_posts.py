@@ -98,6 +98,7 @@ def render_drop(batch_at, lines):
         f'<h3>{lang}</h3><p>{copy}</p><p>{path}</p><p>{connect}</p><p><a href="{SETUP_MENU}">{label}</a></p>'
         for lang, (copy, path, connect, label) in zip(LANGUAGES, DROP)
     ))
+    sections.append('<hr/><p>🌉 Looking for vanilla bridges? <a href="https://t.me/vanilla_bridges">@vanilla_bridges</a></p>')
     return ''.join(sections)
 
 

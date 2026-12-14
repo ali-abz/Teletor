@@ -14,6 +14,7 @@ FOOTER = (
     'Official Tor Project Support: @TorProjectSupportBot\n'
     'Get Tor Browser: @GetTor_Bot'
 )
+OBFS4_CROSS_LINK = '🌉 Vanilla won’t connect? Try obfs4 → [@tor_bridges](https://t.me/tor_bridges)'
 CHANNEL_ERRORS = {
     'CHANNEL_INVALID',
     'CHANNEL_PRIVATE',
@@ -65,7 +66,7 @@ def format_bridge_post(batch_at, lines):
     for health, entries in groupby(lines, key=lambda entry: entry[0]):
         lines_in_section = '\n'.join(line for _, line, _ in entries)
         sections.append(f'**{HEALTH_LABELS[health]}**\n```Bridges\n{lines_in_section}```')
-    return '\n\n'.join([*sections, FOOTER])
+    return '\n\n'.join([*sections, FOOTER, OBFS4_CROSS_LINK])
 
 
 def send_to_telegram(database, channel, channel_id, *, retries_only=False):
@@ -95,7 +96,7 @@ def send_to_telegram(database, channel, channel_id, *, retries_only=False):
                 app = Client(config.bot_session_name)
                 with app:
                     attempting = True
-                    response = app.send_message(channel_id, message)
+                    response = app.send_message(channel_id, message, disable_web_page_preview=True)
                     message_id = getattr(response, 'id', None) or response.message_id
                     database.finish_publication(publication_id, 'sent', message_id=message_id)
                     recorded = True
