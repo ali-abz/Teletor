@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from itertools import groupby
 from pathlib import Path
+from uuid import uuid4
 
 from .extract_bridges import parse_bridge
 
@@ -93,8 +94,57 @@ class BridgeDatabase:
                     db.execute('PRAGMA user_version = 6')
                 db.commit()
                 version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version != 6:
+            if version == 6:
+                self._migrate_webtunnel(db)
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version != 7:
                 raise ValueError(f'Unsupported bridge database schema version: {version}')
+
+    @staticmethod
+    def _migrate_webtunnel(db):
+        # Rebuild the parent tables in place so existing child references keep their names and IDs.
+        db.execute('PRAGMA foreign_keys = OFF')
+        db.execute('BEGIN IMMEDIATE')
+        if db.execute('PRAGMA user_version').fetchone()[0] == 6:
+            db.execute("""CREATE TABLE bridges_v7 (
+                id INTEGER PRIMARY KEY,
+                transport TEXT NOT NULL CHECK (transport IN ('obfs4', 'vanilla', 'webtunnel')),
+                address TEXT NOT NULL,
+                port INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+                fingerprint TEXT,
+                cert TEXT,
+                iat_mode INTEGER,
+                line TEXT NOT NULL UNIQUE,
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                eligibility TEXT NOT NULL CHECK (eligibility IN ('approved', 'review', 'retired')),
+                webtunnel_url TEXT,
+                UNIQUE (fingerprint, webtunnel_url),
+                CHECK ((transport='vanilla' AND cert IS NULL AND iat_mode IS NULL AND webtunnel_url IS NULL)
+                    OR (transport='obfs4' AND fingerprint IS NOT NULL AND cert IS NOT NULL
+                        AND iat_mode IS NOT NULL AND iat_mode BETWEEN 0 AND 2 AND webtunnel_url IS NULL)
+                    OR (transport='webtunnel' AND fingerprint IS NOT NULL AND cert IS NULL
+                        AND iat_mode IS NULL AND webtunnel_url IS NOT NULL))
+            )""")
+            db.execute('INSERT INTO bridges_v7 SELECT bridges.*, NULL FROM bridges')
+            db.execute("""CREATE TABLE ingest_batches_v7 (
+                id INTEGER PRIMARY KEY,
+                source_key TEXT NOT NULL UNIQUE,
+                transport TEXT NOT NULL CHECK (transport IN ('obfs4', 'vanilla', 'webtunnel')),
+                received_at TEXT NOT NULL,
+                accepted_count INTEGER NOT NULL CHECK (accepted_count >= 0),
+                rejected_count INTEGER NOT NULL CHECK (rejected_count >= 0)
+            )""")
+            db.execute('INSERT INTO ingest_batches_v7 SELECT * FROM ingest_batches')
+            db.execute('DROP TABLE bridges')
+            db.execute('DROP TABLE ingest_batches')
+            db.execute('ALTER TABLE bridges_v7 RENAME TO bridges')
+            db.execute('ALTER TABLE ingest_batches_v7 RENAME TO ingest_batches')
+            if db.execute('PRAGMA foreign_key_check').fetchone() is not None:
+                raise ValueError('Bridge database migration failed its foreign key check')
+            db.execute('PRAGMA user_version = 7')
+        db.commit()
+        db.execute('PRAGMA foreign_keys = ON')
 
     @contextmanager
     def connect(self, *, write=False):
@@ -111,7 +161,7 @@ class BridgeDatabase:
 
     def _ingest(self, db, transport, source_key, text, seen_at, eligibility, *, check_new=False):
         if db.execute('SELECT 1 FROM ingest_batches WHERE source_key = ?', (source_key,)).fetchone():
-            return None, []
+            return None, [], 0
 
         bridges = {}
         accepted = rejected = 0
@@ -123,7 +173,8 @@ class BridgeDatabase:
                 rejected += 1
                 continue
             accepted += 1
-            bridges[bridge.line] = bridge
+            key = (bridge.fingerprint, bridge.webtunnel_url) if bridge.webtunnel_url else bridge.line
+            bridges.setdefault(key, bridge)
 
         batch = db.execute(
             '''INSERT INTO ingest_batches (source_key, transport, received_at, accepted_count, rejected_count)
@@ -131,31 +182,37 @@ class BridgeDatabase:
             (source_key, transport, seen_at, accepted, rejected),
         ).lastrowid
         bridge_ids = []
+        new_count = 0
         for bridge in bridges.values():
             inserted = db.execute(
                 '''INSERT INTO bridges
                        (transport, address, port, fingerprint, cert, iat_mode, line,
-                        first_seen_at, last_seen_at, eligibility)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(line) DO NOTHING''',
+                        first_seen_at, last_seen_at, eligibility, webtunnel_url)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT DO NOTHING''',
                 (bridge.transport, bridge.address, bridge.port, bridge.fingerprint,
-                 bridge.cert, bridge.iat_mode, bridge.line, seen_at, seen_at, eligibility),
+                 bridge.cert, bridge.iat_mode, bridge.line, seen_at, seen_at, eligibility, bridge.webtunnel_url),
             )
             if inserted.rowcount:
                 bridge_id = inserted.lastrowid
+                new_count += 1
                 if check_new:
                     db.execute('INSERT INTO bridge_check_schedules (bridge_id, next_check_at) VALUES (?, ?)',
                                (bridge_id, seen_at))
             else:
+                if bridge.webtunnel_url:
+                    bridge_id = db.execute('SELECT id FROM bridges WHERE fingerprint=? AND webtunnel_url=?',
+                                           (bridge.fingerprint, bridge.webtunnel_url)).fetchone()[0]
+                else:
+                    bridge_id = db.execute('SELECT id FROM bridges WHERE line = ?', (bridge.line,)).fetchone()[0]
                 db.execute(
                     '''UPDATE bridges SET first_seen_at = min(first_seen_at, ?),
-                       last_seen_at = max(last_seen_at, ?) WHERE line = ?''',
-                    (seen_at, seen_at, bridge.line),
+                       last_seen_at = max(last_seen_at, ?) WHERE id = ?''',
+                    (seen_at, seen_at, bridge_id),
                 )
-                bridge_id = db.execute('SELECT id FROM bridges WHERE line = ?', (bridge.line,)).fetchone()[0]
             bridge_ids.append(bridge_id)
             db.execute('INSERT INTO batch_bridges VALUES (?, ?)', (batch, bridge_id))
-        return batch, bridge_ids
+        return batch, bridge_ids, new_count
 
     def _queue(self, db, transport, bridge_ids, batch_at, state, *, legacy_batch_id=None):
         if not bridge_ids:
@@ -199,11 +256,19 @@ class BridgeDatabase:
         with self.connect(write=True) as db:
             bridge_ids = {}
             for source_key, text in emails:
-                _, ids = self._ingest(db, transport, source_key, text, now, 'approved', check_new=True)
+                _, ids, _ = self._ingest(db, transport, source_key, text, now, 'approved', check_new=True)
                 bridge_ids.update(dict.fromkeys(ids))
             if not self._has_matching_publication(db, transport, bridge_ids, include_queued=True):
                 self._queue(db, transport, bridge_ids, now, 'queued')
             return len(bridge_ids)
+
+    def ingest_webtunnel(self, source, lines):
+        with self.connect(write=True) as db:
+            _, ids, new_count = self._ingest(
+                db, 'webtunnel', f'webtunnel:{source}:{uuid4().hex}', '\n'.join(lines), utc_now(),
+                'approved', check_new=True,
+            )
+            return ids, new_count
 
     def seen_mail_keys(self, transport):
         with self.connect() as db:
@@ -216,7 +281,7 @@ class BridgeDatabase:
         with self.connect(write=True) as db:
             for transport, state, source_key, timestamp, text in files:
                 eligibility = 'approved' if state in ('queued', 'sent') else 'review'
-                batch_id, bridge_ids = self._ingest(db, transport, source_key, text, timestamp, eligibility)
+                batch_id, bridge_ids, _ = self._ingest(db, transport, source_key, text, timestamp, eligibility)
                 if batch_id is not None and state in ('queued', 'sent'):
                     self._queue(db, transport, bridge_ids, timestamp, state, legacy_batch_id=batch_id)
                 elif state == 'sent':

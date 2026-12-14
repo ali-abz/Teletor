@@ -37,6 +37,18 @@ python3 bridge_health.py --report @teletor_debug_channel
 
 `--seed-recent` enrolls up to the requested number of recently published bridges per transport for daily rechecks. Use `--report` for the debug channel. Add `--language zh` or `--language ru` to preview a translation. The production job runs `--report-public` at 12:45 UTC and publishes three separate, silent posts to each configured bridge channel in Simplified Chinese, Russian, and English. All three use the same snapshot of the last 24 hours. Reports show aggregate checks and publication counts, without bridge lines. Teletor puts bridges with a recent successful bootstrap first within an outgoing batch and keeps other valid lines available. The report distinguishes port reachability from Tor bootstrap, and results can vary across users' networks.
 
+### WebTunnel intake
+
+Run the on-demand intake with a SQLite copy and a tools directory containing Tor and Lyrebird.
+
+```bash
+python3 webtunnel_intake.py --db ./webtunnel-test.sqlite3 --tools-dir /path/to/health-tools --debug
+```
+
+The command reads [Tor's web distributor](https://bridges.torproject.org/options) and [Emerald Onion's public bridge page](https://emeraldonion.org/bridges/). It records each successful source batch and stores one bridge per fingerprint and HTTPS URL, including when both sources return it with different placeholder addresses. New entries get a TCP check against the URL host and a separate Tor bootstrap check if TCP succeeds. Existing entries keep their check history. Schema version 7 preserves existing bridge, intake, delivery and health records.
+
+`--debug` posts a summary with counts and check results to `@teletor_debug_channel`. Omit it to print the summary locally. The intake leaves the publication queue alone. An unavailable source or a page without usable lines is reported separately, and the other source still runs. This command runs on demand.
+
 The worker also schedules the bridges in each channel's latest posted batch. The report gives that exact batch its own summary, using checks from the last 24 hours taken after it was posted. It links to the original post when its Telegram message ID is available. The first failure in a streak is retried after 15 minutes. Two recent completed failures move a bridge lower in future batches, with other valid entries still available. Checks from one server can give different results from a subscriber's network.
 
 ## Import a legacy archive

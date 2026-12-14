@@ -12,6 +12,7 @@ import socket
 import subprocess
 import tempfile
 from time import monotonic
+from urllib.parse import urlsplit
 
 from . import health_store
 from .extract_bridges import parse_bridge
@@ -32,20 +33,55 @@ def elapsed_ms(started):
     return int((monotonic() - started) * 1000)
 
 
-def tcp_check(bridge, timeout=5):
-    started = monotonic()
-    address = ipaddress.ip_address(bridge.address)
+def _ip_address(value):
+    address = ipaddress.ip_address(value)
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
-        address = address.ipv4_mapped
-    if not address.is_global or address.is_multicast or address.is_reserved:
+        return address.ipv4_mapped
+    return address
+
+
+def _public_address(value):
+    address = _ip_address(value)
+    return address.is_global and not address.is_multicast and not address.is_reserved
+
+
+def tcp_check(bridge, timeout=5):
+    if not _public_address(bridge.address):
         return Result('skipped', 0, 'non_public_endpoint')
+    return _connect_tcp(str(_ip_address(bridge.address)), bridge.port, timeout)
+
+
+def _connect_tcp(address, port, timeout):
+    started = monotonic()
     try:
-        with socket.create_connection((str(address), bridge.port), timeout=timeout):
+        with socket.create_connection((address, port), timeout=timeout):
             return Result('ok', elapsed_ms(started))
     except TimeoutError:
         return Result('timeout', elapsed_ms(started), 'connect_timeout')
     except OSError as exc:
         return Result('failed', elapsed_ms(started), type(exc).__name__)
+
+
+def webtunnel_tcp_check(bridge, timeout=5):
+    url = urlsplit(bridge.webtunnel_url)
+    port = url.port or 443
+    started = monotonic()
+    try:
+        answers = socket.getaddrinfo(url.hostname, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return Result('failed', elapsed_ms(started), 'dns_lookup_failed'), None
+    addresses = dict.fromkeys(answer[4][0] for answer in answers)
+    if not addresses or any('%' in address or not _public_address(address) for address in addresses):
+        return Result('skipped', elapsed_ms(started), 'non_public_endpoint'), None
+    for remaining, address in zip(range(len(addresses), 0, -1), addresses):
+        budget = timeout - (monotonic() - started)
+        if budget <= 0:
+            return Result('timeout', elapsed_ms(started), 'connect_timeout'), None
+        result = _connect_tcp(address, port, budget / remaining)
+        if result.status == 'ok':
+            endpoint = f'[{address}]:{port}' if ':' in address else f'{address}:{port}'
+            return Result('ok', elapsed_ms(started)), endpoint
+    return Result(result.status, elapsed_ms(started), result.reason), None
 
 
 def _bundled_binary(tools_dir, *names):
@@ -85,22 +121,32 @@ def _monitor_tor(process, timeout, started):
     return Result('timeout', elapsed_ms(started), 'bootstrap_timeout', progress)
 
 
-def tor_check(bridge, tools_dir, timeout=90):
+def tor_check(bridge, tools_dir, timeout=90, *, webtunnel_endpoint=None):
     started = monotonic()
     tools_dir = Path(tools_dir).resolve()
     tor = _bundled_binary(tools_dir, 'tor')
-    transport = _bundled_binary(tools_dir, 'lyrebird', 'obfs4proxy') if bridge.transport == 'obfs4' else None
-    if not tor or (bridge.transport == 'obfs4' and transport is None):
+    transport = None
+    if bridge.transport == 'obfs4':
+        transport = _bundled_binary(tools_dir, 'lyrebird', 'obfs4proxy')
+    elif bridge.transport == 'webtunnel':
+        transport = _bundled_binary(tools_dir, 'lyrebird')
+        if not webtunnel_endpoint:
+            return Result('skipped', 0, 'no_public_https_destination')
+    if not tor or (bridge.transport != 'vanilla' and transport is None):
         return Result('unavailable', 0, 'tor_or_transport_missing')
 
     with tempfile.TemporaryDirectory(prefix='teletor-probe-') as directory:
         torrc = Path(directory) / 'torrc'
+        line = bridge.line
+        if webtunnel_endpoint:
+            # Keep the original URL and TLS hostname, but only dial the public IP that passed TCP.
+            line += f' addr={webtunnel_endpoint}'
         options = [
             'ClientOnly 1', 'RunAsDaemon 0', 'UseBridges 1', 'SocksPort auto', 'ClientUseIPv6 1',
-            'Log notice stdout', f'DataDirectory {json.dumps(directory)}', f'Bridge {bridge.line}',
+            'Log notice stdout', f'DataDirectory {json.dumps(directory)}', f'Bridge {line}',
         ]
         if transport:
-            options.append(f'ClientTransportPlugin obfs4 exec {transport}')
+            options.append(f'ClientTransportPlugin {bridge.transport} exec {transport}')
         for option, name in (('GeoIPFile', 'geoip'), ('GeoIPv6File', 'geoip6')):
             file = tools_dir / name
             if file.is_file():
@@ -134,20 +180,26 @@ def tor_check(bridge, tools_dir, timeout=90):
                     os.killpg(process.pid, signal.SIGKILL)
 
 
-def run_due_checks(database, tools_dir, limit):
-    health_store.schedule_latest(database)
+def run_due_checks(database, tools_dir, limit, *, transport=None):
+    if transport is None:
+        health_store.schedule_latest(database)
     completed = 0
     for _ in range(limit):
-        claimed = health_store.claim_check(database)
+        claimed = health_store.claim_check(database, transport=transport)
         if claimed is None:
             break
         row, token = claimed
         bridge = parse_bridge(row['line'], row['transport'])
-        tcp = tcp_check(bridge) if bridge else Result('skipped', 0, 'invalid_bridge_line')
+        endpoint = None
+        if bridge and bridge.transport == 'webtunnel':
+            tcp, endpoint = webtunnel_tcp_check(bridge)
+        else:
+            tcp = tcp_check(bridge) if bridge else Result('skipped', 0, 'invalid_bridge_line')
         health_store.record_check(database, row['id'], token, 'tcp', tcp)
         tor = None
         if tcp.status == 'ok':
-            tor = tor_check(bridge, tools_dir)
+            tor = (tor_check(bridge, tools_dir, webtunnel_endpoint=endpoint) if endpoint else
+                   tor_check(bridge, tools_dir))
             health_store.record_check(database, row['id'], token, 'tor', tor)
         outcome = (tor or tcp).status
         retry_after = None

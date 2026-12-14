@@ -75,7 +75,7 @@ def seed_recent(database, limit):
             )
 
 
-def claim_check(database):
+def claim_check(database, *, transport=None):
     """Lease one due check so interrupted workers can safely retry it."""
     now = datetime.now(timezone.utc)
     timestamp = now.isoformat(timespec='seconds')
@@ -85,11 +85,12 @@ def claim_check(database):
                FROM bridge_check_schedules s JOIN bridges b ON b.id=s.bridge_id
                WHERE b.eligibility='approved' AND s.next_check_at<=?
                  AND (s.lease_until IS NULL OR s.lease_until<=?)
+                 AND (? IS NULL OR b.transport=?)
                ORDER BY EXISTS (
                    SELECT 1 FROM publication_bridges pb JOIN publications p ON p.id=pb.publication_id
                    WHERE pb.bridge_id=b.id AND p.state='queued' AND p.attempt_count=0 AND p.health_wait_until>?
                ) DESC, s.next_check_at, s.bridge_id LIMIT 1""",
-            (timestamp, timestamp, timestamp),
+            (timestamp, timestamp, transport, transport, timestamp),
         ).fetchone()
         if bridge is None:
             return None
@@ -163,11 +164,12 @@ def report_snapshot(database, now):
                SELECT b.transport, c.method, c.result, c.duration_ms
                FROM latest_runs r JOIN bridge_checks c ON c.run_id=r.run_id
                JOIN bridges b ON b.id=r.bridge_id
-               WHERE r.rank=1 AND c.checked_at<=?""",
+               WHERE r.rank=1 AND b.transport IN ('obfs4', 'vanilla') AND c.checked_at<=?""",
             (since, until, until),
         ).fetchall()
         counts = db.execute(
-            """SELECT (SELECT count(*) FROM bridges WHERE first_seen_at>=? AND first_seen_at<=?),
+            """SELECT (SELECT count(*) FROM bridges WHERE first_seen_at>=? AND first_seen_at<=?
+                       AND transport IN ('obfs4', 'vanilla')),
                       (SELECT count(*) FROM publications WHERE state='sent' AND sent_at>=? AND sent_at<=?)""",
             (since, until, since, until),
         ).fetchone()

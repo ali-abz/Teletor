@@ -143,6 +143,6 @@ class DeliveryTest(unittest.TestCase):
                           VALUES ('obfs4', 'queued', '', '')""")
         database = BridgeDatabase(old_path)
         with database.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 6)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0], 7)
             self.assertEqual(tuple(db.execute('SELECT state, retry_scope FROM publications').fetchone()), ('queued', None))
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])

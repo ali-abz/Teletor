@@ -6,10 +6,11 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
 
 
 BRIDGE_LINE = re.compile(
-    r'(?:Bridge[ \t]+)?(?:(?P<transport>obfs4)[ \t]+)?'
+    r'(?:Bridge[ \t]+)?(?:(?P<transport>obfs4|webtunnel)[ \t]+)?'
     r'(?P<host>[0-9.]+|\[[0-9a-f:.]*:[0-9a-f:.]*\]):(?P<port>[0-9]{1,5})'
     r'(?:[ \t]+(?P<fingerprint>[0-9a-f]{40}))?(?P<options>.*)',
     re.IGNORECASE,
@@ -19,6 +20,8 @@ OBFS4_OPTIONS = re.compile(
     r'|[ \t]+iat-mode=(?P<iat_first>[012])[ \t]+cert=(?P<cert_last>[A-Za-z0-9+/]+={0,2}))'
 )
 OBFS4_CERT_BYTES = 20 + 32  # Node ID and ntor public key.
+WEBTUNNEL_URL = re.compile(r'https://[A-Za-z0-9._~:/?\[\]@!$&()*+,;=%-]+', re.IGNORECASE)
+WEBTUNNEL_VERSION = re.compile(r'ver=[0-9]+(?:\.[0-9]+){1,3}')
 
 
 @dataclass(frozen=True)
@@ -30,6 +33,22 @@ class Bridge:
     cert: str | None
     iat_mode: int | None
     line: str
+    webtunnel_url: str | None = None
+
+
+def canonical_webtunnel_url(value):
+    if not WEBTUNNEL_URL.fullmatch(value):
+        return None
+    try:
+        url = urlsplit(value)
+        if (not url.hostname or url.username is not None or not url.path.startswith('/')
+                or url.path == '/' or url.port == 0):
+            return None
+        host = f'[{url.hostname}]' if ':' in url.hostname else url.hostname
+        authority = f'{host}:{url.port}' if url.port not in (None, 443) else host
+    except ValueError:
+        return None
+    return urlunsplit(('https', authority, url.path, url.query, ''))
 
 
 def parse_bridge(line, transport):
@@ -55,6 +74,20 @@ def parse_bridge(line, transport):
         if match['options']:
             return None
         return Bridge(transport, str(address), port, fingerprint, None, None, canonical)
+
+    if transport == 'webtunnel':
+        if not fingerprint or not match['options'].startswith((' ', '\t')):
+            return None
+        options = match['options'].split()
+        urls = [option[4:] for option in options if option.startswith('url=')]
+        versions = [option for option in options if WEBTUNNEL_VERSION.fullmatch(option)]
+        if len(urls) != 1 or len(versions) > 1 or len(options) != len(urls) + len(versions):
+            return None
+        url = canonical_webtunnel_url(urls[0])
+        if url is None:
+            return None
+        canonical = ' '.join((f'webtunnel {canonical} url={url}', *versions))
+        return Bridge(transport, str(address), port, fingerprint, None, None, canonical, url)
 
     options = OBFS4_OPTIONS.fullmatch(match['options'])
     if not fingerprint or not options:
