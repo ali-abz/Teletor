@@ -91,9 +91,15 @@ def _matched_transport(headers, requests, reply_address):
     if from_fields[0].addresses[0].addr_spec.casefold() != reply_address.casefold():
         return None
     reply_fields = headers.get_all('In-Reply-To', [])
-    if len(reply_fields) != 1 or not MESSAGE_ID.fullmatch(str(reply_fields[0]).strip()):
+    if len(reply_fields) != 1:
         return None
-    transport = requests.get(_digest(str(reply_fields[0]).strip()))
+    reply_id = str(reply_fields[0]).strip()
+    # Tor's distributor can add brackets around an already bracketed Message-ID.
+    if reply_id.startswith('<<') and reply_id.endswith('>>'):
+        reply_id = reply_id[1:-1]
+    if not MESSAGE_ID.fullmatch(reply_id):
+        return None
+    transport = requests.get(_digest(reply_id))
     if transport is None:
         return None
     # Gmail adds its own result above any authentication headers from the sender.

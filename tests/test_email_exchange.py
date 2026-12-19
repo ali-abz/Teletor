@@ -76,7 +76,7 @@ class BridgeRepliesTest(unittest.TestCase):
         self.database.record_email_request(_digest('<other@example.com>'), mailbox_key('other@example.com'), 'obfs4')
         self.set_messages({
             b'1': email_fixture(OBFS_REQUEST, OBFS4),
-            b'2': email_fixture(VANILLA_REQUEST, VANILLA),
+            b'2': email_fixture(f'<{VANILLA_REQUEST}>', VANILLA),
             b'3': email_fixture('<other@example.com>', OBFS4),
             b'4': email_fixture(OBFS_REQUEST, OBFS4, sender='personal@example.com'),
             b'5': email_fixture(OBFS_REQUEST, OBFS4, auth=TOR_AUTH.replace('dmarc=pass', 'dmarc=fail')),
