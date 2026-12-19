@@ -35,7 +35,7 @@ python3 bridge_health.py --preview
 python3 bridge_health.py --report @teletor_debug_channel
 ```
 
-`--seed-recent` enrolls up to the requested number of recently published bridges per transport for daily rechecks. Use `--report` for the debug channel. Add `--language zh` or `--language ru` to preview a translation. The production job runs `--report-public` at 12:45 UTC and publishes three separate, silent posts to each configured bridge channel in Simplified Chinese, Russian, and English. All three use the same snapshot of the last 24 hours. Reports show aggregate checks and publication counts, without bridge lines. Teletor puts bridges with a recent successful bootstrap first within an outgoing batch and keeps other valid lines available. The report distinguishes port reachability from Tor bootstrap, and results can vary across users' networks.
+`--seed-recent` enrolls up to the requested number of recently published bridges per transport for daily rechecks. The daily report runs in the debug channel only. Use `--report` for the debug channel and add `--language zh` or `--language ru` to preview a translation. Keep `--report-public` out of the production schedule. The report shows aggregate checks and publication counts without bridge lines. Teletor puts bridges with a recent successful bootstrap first within an outgoing batch and keeps other valid lines available. The report distinguishes port reachability from Tor bootstrap, and results can vary across users' networks.
 
 ### WebTunnel intake
 
