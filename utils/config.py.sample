@@ -13,15 +13,12 @@ bridge_reply_address = 'bridges@torproject.org'
 obfs4_web_interval_hours = 24  # Minimum time between web fetches during a normal gathering run. Set 0 to disable.
 
 
-def _account(username, password, command):
-    return {
-        'username': username,
-        'password': password,
-        'msg': f'From: {username}\r\nTo: bridges@torproject.org\r\n\r\n{command}\r\n',
-    }
+def _account(username, password):
+    return {'username': username, 'password': password}
 
 
-obfs4_1 = _account('mail1@gmail.com', '', 'get transport obfs4')
-obfs4_2 = _account('mail2@gmail.com', '', 'get transport obfs4')
-obfs4_3 = _account('mail3@gmail.com', '', 'get transport obfs4')
-vanilla_1 = _account('mail4@gmail.com', '', 'get transport')
+# The slot names are kept for existing installations. All addresses request both types.
+obfs4_1 = _account('mail1@gmail.com', '')
+obfs4_2 = _account('mail2@gmail.com', '')
+obfs4_3 = _account('mail3@gmail.com', '')
+vanilla_1 = _account('mail4@gmail.com', '')

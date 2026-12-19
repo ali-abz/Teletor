@@ -2,58 +2,62 @@ import argparse
 import imaplib
 import logging
 import sqlite3
+from contextlib import ExitStack
 
-from utils import account, broadcast, config, extract_bridges, ops_alerts, web_sources
+from utils import account, broadcast, config, ops_alerts, web_sources
 from utils.bridge_db import BridgeDatabase, DEFAULT_DB_PATH
-from utils.email_exchange import BRIDGE_ADDRESS
+from utils.email_exchange import BRIDGE_ADDRESS, BRIDGE_COMMANDS, move_replies_to_trash, receive_bridge_replies
 
-# Initialize the configured request accounts by transport.
-obfs_accounts = [
-    account.Account(**account_config)
-    for account_config in (config.obfs4_1, config.obfs4_2, config.obfs4_3)
-]
-vanilla_accounts = [account.Account(**config.vanilla_1)]
-all_accounts = obfs_accounts + vanilla_accounts
+# Keep the existing private configuration slots and use every distinct address for both types.
+all_accounts = {}
+for settings in (config.obfs4_1, config.obfs4_2, config.obfs4_3, config.vanilla_1):
+    all_accounts.setdefault(settings['username'].casefold(), account.Account(**settings))
 logger = logging.getLogger(__name__)
 
 
-def send_all():
+def send_all(database):
     success = True
-    for number, acc in enumerate(all_accounts, start=1):
-        try:
-            acc.send()
-        except OSError as exc:
-            logger.error('Request account %s failed (%s)', number, type(exc).__name__)
-            success = False
+    for number, acc in enumerate(all_accounts.values(), start=1):
+        for transport in BRIDGE_COMMANDS:
+            try:
+                acc.send(database, transport)
+            except OSError as exc:
+                logger.error('%s request account %s failed (%s)', transport, number, type(exc).__name__)
+                success = False
     return success
 
 
-def receive_all(database):
+def receive_all(database, *, trash=True):
     reply_address = getattr(config, 'bridge_reply_address', BRIDGE_ADDRESS)
     success = True
-    for transport, accounts in (('obfs4', obfs_accounts), ('vanilla', vanilla_accounts)):
-        # Drain any pre-upgrade spool files before reading new replies directly.
-        directories = getattr(config, f'{transport}_dirs', None)
-        spool_count = extract_bridges.extract_from_directory(database, directories, transport) if directories else 0
-
-        seen_keys = database.seen_mail_keys(transport)
-        replies = {}
-        mailbox_ok = True
-        for number, acc in enumerate(accounts, start=1):
+    mailbox_results = []
+    replies = {transport: [] for transport in BRIDGE_COMMANDS}
+    with ExitStack() as stack:
+        for number, acc in enumerate(all_accounts.values(), start=1):
             try:
-                for key, body in acc.receive(transport, seen_keys, reply_address):
-                    replies[key] = body
-                    seen_keys.add(key)
+                mail = stack.enter_context(acc.open_mailbox())
+                uidvalidity, matched = receive_bridge_replies(mail, database, acc.username, reply_address)
+                for reply in matched:
+                    replies[reply.transport].append((reply.source_key, reply.body))
+                mailbox_results.append((number, mail, uidvalidity, matched))
             except (OSError, imaplib.IMAP4.error, RuntimeError) as exc:
-                logger.error('%s mailbox %s failed (%s)', transport, number, type(exc).__name__)
-                mailbox_ok = False
-        valid_count = database.ingest_email_batch(transport, replies.items())
-        if transport == 'vanilla' and mailbox_ok:
+                logger.error('Mailbox %s failed (%s)', number, type(exc).__name__)
+                success = False
+        saved = {transport: database.ingest_email_batch(transport, items) for transport, items in replies.items()}
+        if success and trash:
             try:
-                ops_alerts.record_vanilla(spool_count + valid_count)
+                ops_alerts.record_vanilla(saved['vanilla'])
             except (OSError, sqlite3.Error) as exc:
                 logger.error('Could not record vanilla intake result (%s)', type(exc).__name__)
-        success = success and mailbox_ok
+        if trash:
+            # A failed move leaves a saved reply in the inbox for an idempotent retry.
+            for number, mail, uidvalidity, matched in mailbox_results:
+                try:
+                    move_replies_to_trash(mail, uidvalidity, matched)
+                except RuntimeError as exc:
+                    logger.warning('Mailbox %s cleanup deferred: %s', number, exc)
+                except (OSError, imaplib.IMAP4.error) as exc:
+                    logger.warning('Mailbox %s cleanup deferred (%s)', number, type(exc).__name__)
     return success
 
 
@@ -74,7 +78,7 @@ def main():
         broadcast_all(database, retries_only=True)
         return 0
 
-    sent_requests = send_all()
+    sent_requests = send_all(database)
     received_replies = receive_all(database)
     web_sources.collect_obfs4(database, getattr(config, 'obfs4_web_interval_hours', 24))
     broadcast_all(database)

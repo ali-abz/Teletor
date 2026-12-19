@@ -104,7 +104,20 @@ class BridgeDatabase:
                     db.execute('PRAGMA user_version = 8')
                 db.commit()
                 version = db.execute('PRAGMA user_version').fetchone()[0]
-            if version != 8:
+            if version == 8:
+                db.execute('BEGIN IMMEDIATE')
+                if db.execute('PRAGMA user_version').fetchone()[0] == 8:
+                    db.execute('''CREATE TABLE bridge_email_requests (
+                        request_key TEXT PRIMARY KEY,
+                        mailbox_key TEXT NOT NULL,
+                        transport TEXT NOT NULL CHECK (transport IN ('obfs4', 'vanilla')),
+                        created_at TEXT NOT NULL
+                    )''')
+                    db.execute('CREATE INDEX bridge_email_mailbox ON bridge_email_requests(mailbox_key, created_at)')
+                    db.execute('PRAGMA user_version = 9')
+                db.commit()
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+            if version != 9:
                 raise ValueError(f'Unsupported bridge database schema version: {version}')
 
     @staticmethod
@@ -269,6 +282,17 @@ class BridgeDatabase:
                 self._queue(db, transport, bridge_ids, now, 'queued')
             return len(bridge_ids)
 
+    def record_email_request(self, request_key, mailbox_key, transport):
+        # Commit before SMTP so a fast reply or an ambiguous send remains matchable.
+        with self.connect(write=True) as db:
+            db.execute('INSERT INTO bridge_email_requests VALUES (?, ?, ?, ?)',
+                       (request_key, mailbox_key, transport, utc_now()))
+
+    def email_requests(self, mailbox_key):
+        with self.connect() as db:
+            return db.execute('''SELECT request_key, transport, created_at FROM bridge_email_requests
+                                 WHERE mailbox_key=? ORDER BY created_at''', (mailbox_key,)).fetchall()
+
     def reserve_web_fetch(self, feed, interval_hours):
         if interval_hours < 0:
             raise ValueError('Web collection interval must be nonnegative')
@@ -289,13 +313,6 @@ class BridgeDatabase:
                 'approved', check_new=True,
             )
             return ids, new_count
-
-    def seen_mail_keys(self, transport):
-        with self.connect() as db:
-            return {row[0] for row in db.execute(
-                "SELECT source_key FROM ingest_batches WHERE transport = ? AND source_key LIKE 'imap:%'",
-                (transport,),
-            )}
 
     def import_archive(self, files):
         with self.connect(write=True) as db:

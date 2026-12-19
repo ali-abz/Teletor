@@ -16,6 +16,7 @@ Git tracks [the SQL schema](utils/bridge_schema.sql) and the application code. S
 |---|---|
 | `bridges` | One row per normalized bridge line, including transport, address, port, optional fingerprint, obfs4 options, first and last sightings, and publication eligibility. A changed certificate or IAT mode creates a distinct row. |
 | `ingest_batches` | One row per processed source with a stable import key, timestamp, and accepted and rejected line counts. An email batch can count non-bridge prose as rejected lines. |
+| `bridge_email_requests` | Hashed outgoing message IDs and mailbox addresses, requested transport, and request time. |
 | `batch_bridges` | The bridge configurations found in each source. |
 | `publications` | The bridge-batch queue and sent history, including state, attempt count, and Telegram message ID when recorded. The channel key is `obfs4` or `vanilla`. |
 | `publication_bridges` | The bridge configurations in each post, in display order. |
@@ -94,11 +95,13 @@ PRAGMA foreign_key_check;
 
 ## Publishing and recovery
 
-`run.py` fetches bridge replies over read-only IMAP, validates the extracted lines, and sends one queued batch per channel. The default reply address is `bridges@torproject.org`. Set `bridge_reply_address` in the private config if your distributor uses a different reply address. SQLite records a source key based on the transport, hashed mailbox alias, UIDVALIDITY, and message UID, so it can skip previously ingested replies. The database stores parsed bridge lines and counts. Message bodies stay in mail.
+Every configured Gmail address requests both obfs4 and vanilla bridges. Teletor keeps the existing account slots and records each outgoing request in SQLite before sending. Incoming mail is searched by the configured reply address (`bridges@torproject.org` by default). Teletor checks sender authentication and matches `In-Reply-To` to a recorded request for that mailbox before fetching the message body. It validates bridge lines against the transport recorded on the request.
+
+After the SQLite commit, Teletor moves each matching message with valid bridge lines to Gmail's built-in Trash using its individual IMAP UID. Show the Trash label in IMAP for each account to enable cleanup. If Trash is unavailable or a move fails, the saved reply stays in the inbox and cleanup is retried on a later run. SQLite deduplicates by mailbox, transport, UIDVALIDITY, and message UID. Unmatched messages, including replies to requests sent before request tracking, stay in the inbox. SQLite stores bridge data and counts. Message bodies stay in Gmail.
 
 A normal gathering run also checks whether obfs4 web intake is due. Set `obfs4_web_interval_hours` in private config to change the default 24-hour minimum gap, or set it to `0` to disable collection. SQLite records the attempt before fetching, so a failed request or overlapping run still respects the interval. The first regular gathering run after the interval elapses fetches one batch. Web intake deduplicates against existing bridge records and schedules health checks for new configurations. Web results go into the inventory, and email intake continues to supply the publication queue.
 
-Existing deployments can keep their legacy directory settings. Any pending spool files in those directories are committed to SQLite before being archived. `just_get_bridges.py` sends requests on request-only schedules. `broadcast_iat_bridges.py` uses sent obfs4 batches for its weekly roundup. `replace_bridges.py` uses the latest eligible obfs4 entries from sent history and writes them to the host's Tor configuration.
+Scheduled intake uses tracked Gmail replies. Use the [legacy import](#import-a-legacy-archive) for old spool files. `just_get_bridges.py` sends tracked requests on request-only schedules. `broadcast_iat_bridges.py` uses sent obfs4 batches for its weekly roundup. `replace_bridges.py` uses the latest eligible obfs4 entries from sent history and writes them to the host's Tor configuration.
 
 Teletor compares complete bridge sets within each channel and ignores line order. New replies are recorded even when their set matches a pending or sent post. Before sending, Teletor compares the final eligible set with sent history to catch duplicates already in the queue. Those rows get a terminal `failed` state with the reason `Duplicate bridge set` and no send attempt. A different set can still be published, including a batch that adds one bridge to a previously sent set.
 

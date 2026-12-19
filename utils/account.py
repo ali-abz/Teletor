@@ -1,14 +1,13 @@
-from .email_exchange import receive_bridge_replies, send_mail
+from .email_exchange import open_mailbox, send_request
 
 
 class Account:
-    def __init__(self, username, password, msg, directories=None):
+    def __init__(self, username, password, msg=None, directories=None):
         self.username = username
         self.password = password
-        self.msg = msg
 
-    def send(self):
-        send_mail(self.username, self.password, self.msg)
+    def send(self, database, transport):
+        send_request(database, self.username, self.password, transport)
 
-    def receive(self, transport, seen_keys, reply_address):
-        return receive_bridge_replies(self.username, self.password, transport, seen_keys, reply_address)
+    def open_mailbox(self):
+        return open_mailbox(self.username, self.password)
